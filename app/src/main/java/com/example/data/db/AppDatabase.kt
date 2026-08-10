@@ -33,8 +33,13 @@ data class Settings(
     val wallpaperTarget: Int = 3, // 1 = Home screen, 2 = Lock screen, 3 = Both
     val lastUpdateTime: Long = 0,
     val currentWallpaperUrl: String = "",
+    val currentWallpaperSubreddit: String = "",
     val themePreference: Int = 0, // 0 = Follow System, 1 = Always Light, 2 = Always Dark
-    val wallpaperSource: Int = 0 // 0 = Favorite subreddits, 1 = Saved pictures (favorite images), 2 = Both
+    val wallpaperSource: Int = 0, // 0 = Favorite subreddits, 1 = Saved pictures (favorite images), 2 = Both
+    val historyUrls: String = "", // Comma-separated history of max 10 URLs
+    val blockedUrls: String = "", // Comma-separated list of blocked URLs
+    val preferredScheduleHour: Int = -1, // Preferred hour of day (0-23) for rotation, -1 for disabled
+    val preferredScheduleMinute: Int = 0 // Preferred minute of hour (0-59) for rotation
 )
 
 // --- DAOs ---
@@ -91,7 +96,7 @@ interface SettingsDao {
 
 @Database(
     entities = [FavoriteSubreddit::class, FavoriteImage::class, Settings::class],
-    version = 3,
+    version = 6,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -110,7 +115,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "wallpaper_manager_db"
                 )
-                .fallbackToDestructiveMigration()
+                .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
                 INSTANCE = instance
                 instance

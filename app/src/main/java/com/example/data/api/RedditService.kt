@@ -9,21 +9,29 @@ import retrofit2.http.Path
 import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
 
+import okhttp3.ResponseBody
+
 interface RedditService {
-    @GET("r/{subreddit}/hot.json")
-    suspend fun getSubredditPosts(
-        @Path("subreddit") subreddit: String,
-        @Query("limit") limit: Int = 50,
-        @Query("after") after: String? = null
-    ): RedditResponse
+    @GET
+    suspend fun getSubredditRss(@retrofit2.http.Url url: String): ResponseBody
+
+    @GET
+    suspend fun getMemeSubmissions(@retrofit2.http.Url url: String): MemeApiResponse
 
     @GET("r/{subreddit}/{sort}.json")
-    suspend fun getSubredditPostsSorted(
+    suspend fun getSubredditJson(
         @Path("subreddit") subreddit: String,
-        @Path("sort") sort: String, // "hot", "new", "top"
+        @Path("sort") sort: String,
+        @Query("limit") limit: Int = 30,
+        @Query("after") after: String? = null
+    ): RedditListingResponse
+
+    @GET("search.json")
+    suspend fun searchSubmissions(
+        @Query("q") query: String,
         @Query("limit") limit: Int = 50,
         @Query("after") after: String? = null
-    ): RedditResponse
+    ): RedditListingResponse
 
     companion object {
         private const val BASE_URL = "https://www.reddit.com/"
@@ -34,7 +42,7 @@ interface RedditService {
                 level = HttpLoggingInterceptor.Level.HEADERS
             }
 
-            // Custom User-Agent mimicking a standard web browser to prevent Reddit 429/403 blocks in cloud environments
+            // Custom User-Agent mimicking a standard mobile browser to prevent Reddit 429/403 blocks
             val client = OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
@@ -42,7 +50,7 @@ interface RedditService {
                 .addInterceptor { chain ->
                     val original = chain.request()
                     val request = original.newBuilder()
-                        .header("User-Agent", "android:com.example.wallpaper.app:v1.2.3 (by /u/dev)")
+                        .header("User-Agent", "android:com.example.wallpaper:v1.0.0 (by /u/ludovic_c)")
                         .build()
                     chain.proceed(request)
                 }

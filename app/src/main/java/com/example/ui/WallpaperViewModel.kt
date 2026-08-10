@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.*
 import com.example.data.api.RedditPost
+import com.example.data.api.mediumImageUrl
 import com.example.data.api.RedditService
 import com.example.data.db.AppDatabase
 import com.example.data.db.FavoriteImage
@@ -40,6 +41,11 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _searchState = MutableStateFlow<UiState<List<RedditPost>>>(UiState.Idle)
     val searchState: StateFlow<UiState<List<RedditPost>>> = _searchState.asStateFlow()
+
+    private val _trendingSubreddits = MutableStateFlow<List<String>>(
+        listOf("wallpaper", "Amoledbackgrounds", "Illustration", "DigitalArt", "space")
+    )
+    val trendingSubreddits: StateFlow<List<String>> = _trendingSubreddits.asStateFlow()
 
     // Subreddit Detail Screen States
     private val _detailSubreddit = MutableStateFlow<String?>(null)
@@ -86,6 +92,19 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun searchSubreddit(subredditName: String) {
         if (subredditName.isBlank()) return
+        
+        // Fetch related subreddits dynamically
+        viewModelScope.launch {
+            try {
+                val related = repository.searchRelatedSubreddits(subredditName)
+                if (related.isNotEmpty()) {
+                    _trendingSubreddits.value = related
+                }
+            } catch (e: Exception) {
+                Log.e("WallpaperViewModel", "Error fetching related subreddits: ${e.message}")
+            }
+        }
+
         viewModelScope.launch {
             _searchState.value = UiState.Loading
             try {
@@ -126,7 +145,7 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
                         title = post.title.orEmpty(),
                         subreddit = post.subreddit.orEmpty(),
                         url = post.url.orEmpty(),
-                        thumbnailUrl = post.thumbnail.orEmpty()
+                        thumbnailUrl = post.mediumImageUrl
                     )
                 )
                 _uiMessage.value = "Saved image to favorites!"
@@ -146,10 +165,40 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun toggleCurrentWallpaperFavorite(url: String, isCurrentlyFav: Boolean) {
+        viewModelScope.launch {
+            if (isCurrentlyFav) {
+                // Determine ID by looking for the matching URL
+                val existing = favoriteImages.value.find { it.url == url }
+                if (existing != null) {
+                    repository.removeFavoriteImage(existing.id)
+                    _uiMessage.value = "Image removed from favorites."
+                }
+            } else {
+                repository.addFavoriteImage(
+                    FavoriteImage(
+                        id = "auto_${url.hashCode()}",
+                        title = "Auto-Rotated Wallpaper",
+                        subreddit = "auto",
+                        url = url,
+                        thumbnailUrl = url
+                    )
+                )
+                _uiMessage.value = "Saved image to favorites!"
+            }
+        }
+    }
+
     fun updateSettings(newSettings: Settings) {
+        val oldSettings = settings.value
+        val needsReset = newSettings.preferredScheduleHour != oldSettings.preferredScheduleHour ||
+                newSettings.preferredScheduleMinute != oldSettings.preferredScheduleMinute ||
+                newSettings.intervalHours != oldSettings.intervalHours ||
+                newSettings.isRotationEnabled != oldSettings.isRotationEnabled ||
+                newSettings.onlyWifi != oldSettings.onlyWifi
         viewModelScope.launch {
             repository.saveSettings(newSettings)
-            scheduleWallpaperWorker(newSettings)
+            WallpaperWorker.scheduleWallpaperWorker(getApplication(), newSettings, resetSchedule = needsReset)
         }
     }
 
@@ -161,9 +210,28 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
             _isRotating.value = false
             if (success) {
                 _uiMessage.value = "Wallpaper updated successfully!"
+                // Reschedule background rotation worker so that the next execution is pushed exactly one interval (e.g., 24h) from now.
+                WallpaperWorker.scheduleWallpaperWorker(getApplication(), settings.value, resetSchedule = true)
             } else {
                 _uiMessage.value = "Could not update. Verify your internet status & wallpapers source!"
             }
+        }
+    }
+
+    fun blockCurrentWallpaper() {
+        val currentUrl = settings.value.currentWallpaperUrl
+        if (currentUrl.isEmpty()) return
+        
+        val blockedList = settings.value.blockedUrls.split(",").filter { it.isNotBlank() }.toMutableList()
+        if (!blockedList.contains(currentUrl)) {
+            blockedList.add(currentUrl)
+        }
+        val newBlockedString = blockedList.joinToString(",")
+        
+        viewModelScope.launch {
+            repository.saveSettings(settings.value.copy(blockedUrls = newBlockedString))
+            _uiMessage.value = "Wallpaper skipped and added to bin."
+            triggerImmediateRotation()
         }
     }
 
@@ -218,7 +286,7 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
 
                 val fetchedPosts = result.posts
                 detailAfterCursor = result.after
-                detailHasMore = result.after != null && fetchedPosts.isNotEmpty()
+                detailHasMore = result.after != null
 
                 val currentList = if (reset) emptyList() else _detailPosts.value
                 val combined = currentList + fetchedPosts
@@ -247,38 +315,165 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
         _uiMessage.value = null
     }
 
-    private fun scheduleWallpaperWorker(settings: Settings) {
-        val context = getApplication<Application>()
-        val workManager = WorkManager.getInstance(context)
+    private fun scheduleWallpaperWorker(settings: Settings, resetSchedule: Boolean = false) {
+        WallpaperWorker.scheduleWallpaperWorker(getApplication(), settings, resetSchedule)
+    }
 
-        if (!settings.isRotationEnabled) {
-            workManager.cancelUniqueWork("RedditWallpaperRotation")
-            Log.d("WallpaperScheduler", "Scheduled periodic task cancelled.")
-            return
+    // --- Config Backup & Restore ---
+
+    suspend fun exportConfigJson(): String {
+        val settingsObj = database.settingsDao().getSettings() ?: Settings()
+        val subreddits = database.subredditDao().getFavoriteSubredditsList()
+        val images = database.imageDao().getFavoriteImagesList()
+
+        val root = org.json.JSONObject()
+
+        // Settings
+        val settingsJson = org.json.JSONObject().apply {
+            put("isRotationEnabled", settingsObj.isRotationEnabled)
+            put("intervalHours", settingsObj.intervalHours)
+            put("onlyWifi", settingsObj.onlyWifi)
+            put("onlyLightBackgrounds", settingsObj.onlyLightBackgrounds)
+            put("wallpaperTarget", settingsObj.wallpaperTarget)
+            put("themePreference", settingsObj.themePreference)
+            put("wallpaperSource", settingsObj.wallpaperSource)
+            put("historyUrls", settingsObj.historyUrls)
+            put("blockedUrls", settingsObj.blockedUrls)
+            put("preferredScheduleHour", settingsObj.preferredScheduleHour)
+            put("preferredScheduleMinute", settingsObj.preferredScheduleMinute)
         }
+        root.put("settings", settingsJson)
 
-        val networkType = if (settings.onlyWifi) {
-            NetworkType.UNMETERED
-        } else {
-            NetworkType.CONNECTED
+        // Subreddits
+        val subredditsArray = org.json.JSONArray()
+        for (sub in subreddits) {
+            val subJson = org.json.JSONObject().apply {
+                put("name", sub.name)
+                put("displayName", sub.displayName)
+                put("addedAt", sub.addedAt)
+            }
+            subredditsArray.put(subJson)
         }
+        root.put("favoriteSubreddits", subredditsArray)
 
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(networkType)
-            .build()
+        // Images
+        val imagesArray = org.json.JSONArray()
+        for (img in images) {
+            val imgJson = org.json.JSONObject().apply {
+                put("id", img.id)
+                put("title", img.title)
+                put("subreddit", img.subreddit)
+                put("url", img.url)
+                put("thumbnailUrl", img.thumbnailUrl)
+                put("addedAt", img.addedAt)
+            }
+            imagesArray.put(imgJson)
+        }
+        root.put("favoriteImages", imagesArray)
 
-        // Schedules: every 2, 4, 6, 12, 24, 48 hours
-        val periodicWorkRequest = PeriodicWorkRequestBuilder<WallpaperWorker>(
-            settings.intervalHours.toLong(), TimeUnit.HOURS
-        )
-            .setConstraints(constraints)
-            .build()
+        return root.toString(4)
+    }
 
-        workManager.enqueueUniquePeriodicWork(
-            "RedditWallpaperRotation",
-            ExistingPeriodicWorkPolicy.UPDATE,
-            periodicWorkRequest
-        )
-        Log.d("WallpaperScheduler", "Periodic task scheduled! Every ${settings.intervalHours}h, Wifi: ${settings.onlyWifi}")
+    suspend fun importConfigJson(jsonString: String): Boolean {
+        return try {
+            val root = org.json.JSONObject(jsonString)
+
+            // 1. Parse Settings
+            val settingsJson = root.optJSONObject("settings")
+            if (settingsJson != null) {
+                val currentSettings = database.settingsDao().getSettings() ?: Settings()
+                val importedSettings = Settings(
+                    id = 1,
+                    isRotationEnabled = settingsJson.optBoolean("isRotationEnabled", currentSettings.isRotationEnabled),
+                    intervalHours = settingsJson.optInt("intervalHours", currentSettings.intervalHours),
+                    onlyWifi = settingsJson.optBoolean("onlyWifi", currentSettings.onlyWifi),
+                    onlyLightBackgrounds = settingsJson.optBoolean("onlyLightBackgrounds", currentSettings.onlyLightBackgrounds),
+                    wallpaperTarget = settingsJson.optInt("wallpaperTarget", currentSettings.wallpaperTarget),
+                    themePreference = settingsJson.optInt("themePreference", currentSettings.themePreference),
+                    wallpaperSource = settingsJson.optInt("wallpaperSource", currentSettings.wallpaperSource),
+                    historyUrls = settingsJson.optString("historyUrls", currentSettings.historyUrls),
+                    blockedUrls = settingsJson.optString("blockedUrls", currentSettings.blockedUrls),
+                    preferredScheduleHour = settingsJson.optInt("preferredScheduleHour", currentSettings.preferredScheduleHour),
+                    preferredScheduleMinute = settingsJson.optInt("preferredScheduleMinute", currentSettings.preferredScheduleMinute),
+                    // Keep current runtimes so we don't disrupt rotation or background state unless needed
+                    lastUpdateTime = currentSettings.lastUpdateTime,
+                    currentWallpaperUrl = currentSettings.currentWallpaperUrl,
+                    currentWallpaperSubreddit = currentSettings.currentWallpaperSubreddit
+                )
+                database.settingsDao().saveSettings(importedSettings)
+            }
+
+            // 2. Parse Subreddits
+            val subredditsArray = root.optJSONArray("favoriteSubreddits")
+            if (subredditsArray != null) {
+                for (i in 0 until subredditsArray.length()) {
+                    val subJson = subredditsArray.optJSONObject(i) ?: continue
+                    val name = subJson.optString("name")
+                    val displayName = subJson.optString("displayName")
+                    if (name.isNotEmpty() && displayName.isNotEmpty()) {
+                        val addedAt = subJson.optLong("addedAt", System.currentTimeMillis())
+                        database.subredditDao().insertSubreddit(
+                            com.example.data.db.FavoriteSubreddit(name = name, displayName = displayName, addedAt = addedAt)
+                        )
+                    }
+                }
+            }
+
+            // 3. Parse Images
+            val imagesArray = root.optJSONArray("favoriteImages")
+            if (imagesArray != null) {
+                for (i in 0 until imagesArray.length()) {
+                    val imgJson = imagesArray.optJSONObject(i) ?: continue
+                    val id = imgJson.optString("id")
+                    val title = imgJson.optString("title")
+                    val subreddit = imgJson.optString("subreddit")
+                    val url = imgJson.optString("url")
+                    val thumbnailUrl = imgJson.optString("thumbnailUrl")
+                    if (id.isNotEmpty() && url.isNotEmpty()) {
+                        val addedAt = imgJson.optLong("addedAt", System.currentTimeMillis())
+                        database.imageDao().insertImage(
+                            FavoriteImage(
+                                id = id,
+                                title = title,
+                                subreddit = subreddit,
+                                url = url,
+                                thumbnailUrl = thumbnailUrl,
+                                addedAt = addedAt
+                            )
+                        )
+                    }
+                }
+            }
+
+            true
+        } catch (e: Exception) {
+            Log.e("BackupRestore", "Failed to import JSON config: ${e.message}", e)
+            false
+        }
+    }
+
+    fun exportBackup(onResult: (String?) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val json = exportConfigJson()
+                onResult(json)
+            } catch (e: Exception) {
+                Log.e("BackupRestore", "Failed to export JSON: ${e.message}")
+                onResult(null)
+            }
+        }
+    }
+
+    fun importBackup(jsonString: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            val success = importConfigJson(jsonString)
+            if (success) {
+                val newSettings = database.settingsDao().getSettings() ?: Settings()
+                WallpaperWorker.scheduleWallpaperWorker(getApplication(), newSettings, resetSchedule = true)
+                onSuccess()
+            } else {
+                onError("Invalid or corrupted backup file format.")
+            }
+        }
     }
 }
