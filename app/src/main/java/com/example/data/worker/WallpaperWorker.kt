@@ -42,6 +42,10 @@ class WallpaperWorker(
             )
 
             val success = repository.rotateWallpaper(applicationContext)
+            // If it failed specifically because Reddit is throttling us, say so honestly
+            // (the widget & toast then explain the wait instead of blaming connection).
+            val rateLimited = !success &&
+                com.example.data.repository.RedditRateLimiter.secondsRemaining() > 0
             
             // Schedule the next run safely in a separate coroutine after a short delay
             // to ensure this worker has completely finished and is no longer in the RUNNING state.
@@ -60,7 +64,14 @@ class WallpaperWorker(
                 val appWidgetIds = appWidgetManager.getAppWidgetIds(thisWidget)
                 if (appWidgetIds.isNotEmpty()) {
                     val views = RemoteViews(applicationContext.packageName, R.layout.widget_wallpaper_update)
-                    views.setTextViewText(R.id.widget_status_text, if (success) "Success!" else "Failed!")
+                    views.setTextViewText(
+                        R.id.widget_status_text,
+                        when {
+                            success -> "Success!"
+                            rateLimited -> "Reddit busy"
+                            else -> "Failed!"
+                        }
+                    )
                     
                     // Re-bind click intent to ensure button is interactive
                     val intent = Intent(applicationContext, WallpaperUpdateWidget::class.java).apply {
@@ -79,11 +90,12 @@ class WallpaperWorker(
             // Show toast to notify widget users of completion
             val handler = android.os.Handler(android.os.Looper.getMainLooper())
             handler.post {
-                if (success) {
-                    android.widget.Toast.makeText(applicationContext, "Wallpaper updated successfully!", android.widget.Toast.LENGTH_SHORT).show()
-                } else {
-                    android.widget.Toast.makeText(applicationContext, "Could not update wallpaper. Verify connection.", android.widget.Toast.LENGTH_LONG).show()
+                val msg = when {
+                    success -> "Wallpaper updated successfully!"
+                    rateLimited -> "Reddit is busy (rate limit). Try again in a minute."
+                    else -> "Could not update wallpaper. Verify connection."
                 }
+                android.widget.Toast.makeText(applicationContext, msg, android.widget.Toast.LENGTH_LONG).show()
             }
 
             if (success) {

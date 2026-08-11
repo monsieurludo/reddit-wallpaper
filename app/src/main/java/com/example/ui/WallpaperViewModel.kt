@@ -63,8 +63,23 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
     private val _detailError = MutableStateFlow<String?>(null)
     val detailError: StateFlow<String?> = _detailError.asStateFlow()
 
+    // Seconds remaining on Reddit's rate-limit cooldown; 0 when clear. Drives the
+    // live "retry in Ns" countdown on the detail screen and an auto-retry at zero.
+    private val _detailCooldown = MutableStateFlow(0)
+    val detailCooldown: StateFlow<Int> = _detailCooldown.asStateFlow()
+    private var cooldownJob: kotlinx.coroutines.Job? = null
+
     private var detailAfterCursor: String? = null
     private var detailHasMore = true
+
+    // In-memory browse cache so flipping filters / re-opening a subreddit reuses
+    // already-fetched posts instead of hammering Reddit (the source of the 429s).
+    // Keyed by "subreddit|sort". This ONLY affects browsing — the wallpaper rotation
+    // path (rotateWallpaper) never touches this cache and always fetches fresh.
+    // Cleared by refreshDetail() when the user explicitly wants the latest.
+    private data class CachedPage(val posts: List<RedditPost>, val after: String?, val hasMore: Boolean)
+    private val detailCache = mutableMapOf<String, CachedPage>()
+    private fun cacheKey(sub: String, sort: String) = "$sub|$sort"
 
     val favoriteSubreddits: StateFlow<List<com.example.data.db.FavoriteSubreddit>> = repository.getFavoriteSubreddits()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -77,6 +92,18 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _isRotating = MutableStateFlow(false)
     val isRotating: StateFlow<Boolean> = _isRotating.asStateFlow()
+
+    // Seconds remaining on a MANUAL rotation's rate-limit wait (Scheduler button).
+    // Rendered as a persistent, in-place banner (no per-second Toast flicker); 0 = hidden.
+    // The user can also swipe it away, which sets [rotationCountdownDismissed].
+    private val _rotationCountdown = MutableStateFlow(0)
+    val rotationCountdown: StateFlow<Int> = _rotationCountdown.asStateFlow()
+    private val _rotationCountdownDismissed = MutableStateFlow(false)
+    val rotationCountdownDismissed: StateFlow<Boolean> = _rotationCountdownDismissed.asStateFlow()
+
+    fun dismissRotationCountdown() {
+        _rotationCountdownDismissed.value = true
+    }
 
     private val _uiMessage = MutableStateFlow<String?>(null)
     val uiMessage: StateFlow<String?> = _uiMessage.asStateFlow()
@@ -92,18 +119,12 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun searchSubreddit(subredditName: String) {
         if (subredditName.isBlank()) return
-        
-        // Fetch related subreddits dynamically
-        viewModelScope.launch {
-            try {
-                val related = repository.searchRelatedSubreddits(subredditName)
-                if (related.isNotEmpty()) {
-                    _trendingSubreddits.value = related
-                }
-            } catch (e: Exception) {
-                Log.e("WallpaperViewModel", "Error fetching related subreddits: ${e.message}")
-            }
-        }
+
+        // NOTE: We deliberately do NOT fetch "related subreddits" via search.rss here.
+        // That extra call fired on every search, retried on 429, and burned most of
+        // Reddit's ~10 req/min unauthenticated quota — starving the real fetch below
+        // and causing the intermittent "No pictures found". The static trending list
+        // is used instead.
 
         viewModelScope.launch {
             _searchState.value = UiState.Loading
@@ -114,6 +135,9 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
                 } else {
                     _searchState.value = UiState.Success(posts)
                 }
+            } catch (e: com.example.data.repository.RedditRateLimitedException) {
+                Log.w("WallpaperViewModel", "Rate limited searching r/$subredditName")
+                _searchState.value = UiState.Error("Reddit is busy right now (rate limit). Wait a moment and tap search again.")
             } catch (e: Exception) {
                 Log.e("WallpaperViewModel", "Error searching subreddit: ${e.message}")
                 _searchState.value = UiState.Error(e.message ?: "Failed to load r/$subredditName. Please try again.")
@@ -205,6 +229,19 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
     fun triggerImmediateRotation() {
         viewModelScope.launch {
             _isRotating.value = true
+            _rotationCountdownDismissed.value = false
+
+            // If Reddit's per-IP window is already closed, count down via a PERSISTENT
+            // in-place banner (rotationCountdown) rather than re-firing a Toast every
+            // second (which caused the flicker). The user can swipe the banner away.
+            var wait = com.example.data.repository.RedditRateLimiter.secondsRemaining()
+            while (wait > 0 && !_rotationCountdownDismissed.value) {
+                _rotationCountdown.value = wait
+                kotlinx.coroutines.delay(1000)
+                wait--
+            }
+            _rotationCountdown.value = 0
+
             _uiMessage.value = "Rotating wallpaper..."
             val success = repository.rotateWallpaper(getApplication())
             _isRotating.value = false
@@ -212,6 +249,8 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiMessage.value = "Wallpaper updated successfully!"
                 // Reschedule background rotation worker so that the next execution is pushed exactly one interval (e.g., 24h) from now.
                 WallpaperWorker.scheduleWallpaperWorker(getApplication(), settings.value, resetSchedule = true)
+            } else if (com.example.data.repository.RedditRateLimiter.secondsRemaining() > 0) {
+                _uiMessage.value = "Reddit is rate-limiting right now. Try again in a minute."
             } else {
                 _uiMessage.value = "Could not update. Verify your internet status & wallpapers source!"
             }
@@ -238,11 +277,21 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
     fun enterSubredditDetail(subreddit: String) {
         _detailSubreddit.value = subreddit
         _detailSort.value = "newest"
-        _detailPosts.value = emptyList()
         _detailError.value = null
-        detailAfterCursor = null
-        detailHasMore = true
-        loadMoreDetailPosts(reset = true)
+
+        // Reuse the posts Explore ALREADY fetched for this subreddit instead of
+        // re-fetching from scratch (which caused a fresh 429 storm). Explore's
+        // results are sorted-by-newest image posts, so they seed "newest" directly.
+        val searchData = (_searchState.value as? UiState.Success)?.data
+        if (!searchData.isNullOrEmpty() &&
+            _searchQuery.value.trim().equals(subreddit.trim(), ignoreCase = true)
+        ) {
+            val sorted = searchData.sortedByDescending { it.created_utc ?: 0.0 }.distinctBy { it.id }
+            detailCache[cacheKey(subreddit, "newest")] =
+                CachedPage(sorted, after = sorted.lastOrNull()?.id, hasMore = true)
+        }
+
+        loadDetailForCurrentSort()
     }
 
     fun exitSubredditDetail() {
@@ -253,6 +302,34 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
     fun setDetailSort(sort: String) {
         if (_detailSort.value == sort) return
         _detailSort.value = sort
+        _detailError.value = null
+        loadDetailForCurrentSort()
+    }
+
+    /**
+     * User-initiated hard refresh: drops the cached page for this subreddit+sort and
+     * re-fetches from Reddit. This is the "give me the latest" button.
+     */
+    fun refreshDetail() {
+        val sub = _detailSubreddit.value ?: return
+        detailCache.remove(cacheKey(sub, _detailSort.value))
+        _detailError.value = null
+        loadDetailForCurrentSort()
+    }
+
+    /**
+     * Loads the current subreddit+sort from cache if present (no network), otherwise
+     * fetches fresh. Keeps filter-flipping and re-entry from re-hitting Reddit.
+     */
+    private fun loadDetailForCurrentSort() {
+        val sub = _detailSubreddit.value ?: return
+        val cached = detailCache[cacheKey(sub, _detailSort.value)]
+        if (cached != null) {
+            _detailPosts.value = cached.posts
+            detailAfterCursor = cached.after
+            detailHasMore = cached.hasMore
+            return
+        }
         _detailPosts.value = emptyList()
         detailAfterCursor = null
         detailHasMore = true
@@ -264,19 +341,30 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
         if (_detailLoading.value) return
         if (!reset && !detailHasMore) return
 
+        // Proactive throttle: if Reddit already told us the per-IP window is closed,
+        // don't fire a request we KNOW will 429 (which only extends the penalty).
+        // Show the countdown and auto-retry when it clears.
+        val cooldown = com.example.data.repository.RedditRateLimiter.secondsRemaining()
+        if (cooldown > 0 && _detailPosts.value.isEmpty()) {
+            _detailError.value = "Reddit is busy (rate limit). Retrying automatically…"
+            startCooldownThenRetry(cooldown)
+            return
+        }
+
         _detailLoading.value = true
         _detailError.value = null
 
         viewModelScope.launch {
             try {
                 val redditSort = when (_detailSort.value) {
-                    "newest", "oldest" -> "new"
+                    "newest" -> "new"
                     "hot" -> "hot"
-                    "top" -> "top"
                     else -> "new"
                 }
 
-                val limit = 20
+                // Fetch a big page in ONE request rather than many small paged requests —
+                // far friendlier to Reddit's ~1-req/30s per-IP limit.
+                val limit = 50
                 val result = repository.getSubredditPostsSorted(
                     subreddit = sub,
                     sort = redditSort,
@@ -292,14 +380,27 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
                 val combined = currentList + fetchedPosts
                 
                 val finalSorted = when (_detailSort.value) {
+                    // Real timestamps → true newest-first.
                     "newest" -> combined.sortedByDescending { it.created_utc ?: 0.0 }
-                    "oldest" -> combined.sortedBy { it.created_utc ?: 0.0 }
-                    "hot" -> combined.sortedByDescending { it.score ?: 0 }
-                    "top" -> combined.sortedByDescending { it.score ?: 0 }
+                    // Hottest: preserve Reddit's native /hot ranking (the order the
+                    // feed arrived in). RSS has no score, so we must NOT re-sort.
                     else -> combined
                 }
 
-                _detailPosts.value = finalSorted.distinctBy { it.id }
+                val deduped = finalSorted.distinctBy { it.id }
+                _detailPosts.value = deduped
+
+                // Cache this page so re-opening / flipping back to this sort avoids Reddit.
+                if (deduped.isNotEmpty()) {
+                    detailCache[cacheKey(sub, _detailSort.value)] =
+                        CachedPage(deduped, detailAfterCursor, detailHasMore)
+                }
+            } catch (e: com.example.data.repository.RedditRateLimitedException) {
+                Log.w("WallpaperViewModel", "Rate limited loading detail posts; retry in ${e.retryAfterSeconds}s")
+                if (_detailPosts.value.isEmpty()) {
+                    _detailError.value = "Reddit is busy (rate limit). Retrying automatically…"
+                    startCooldownThenRetry(e.retryAfterSeconds)
+                }
             } catch (e: Exception) {
                 Log.e("WallpaperViewModel", "Error leading detail posts: ${e.message}")
                 if (_detailPosts.value.isEmpty()) {
@@ -307,6 +408,29 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             } finally {
                 _detailLoading.value = false
+            }
+        }
+    }
+
+    /**
+     * Counts down [seconds] (from Reddit's own x-ratelimit-reset), updating
+     * [detailCooldown] each second so the UI can show "retry in Ns", then auto-retries
+     * the fetch once the window resets. Cancels any prior countdown.
+     */
+    private fun startCooldownThenRetry(seconds: Int) {
+        cooldownJob?.cancel()
+        cooldownJob = viewModelScope.launch {
+            var remaining = seconds.coerceAtLeast(1)
+            while (remaining > 0) {
+                _detailCooldown.value = remaining
+                kotlinx.coroutines.delay(1000)
+                remaining--
+            }
+            _detailCooldown.value = 0
+            // Window should be clear now — retry the current sort (still no cache).
+            if (_detailSubreddit.value != null && _detailPosts.value.isEmpty()) {
+                _detailError.value = null
+                loadMoreDetailPosts(reset = true)
             }
         }
     }

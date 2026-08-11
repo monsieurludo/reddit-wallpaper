@@ -8,22 +8,81 @@ import android.util.Log
 import com.example.data.api.RedditPost
 import com.example.data.api.RedditPostsPage
 import com.example.data.api.RedditService
-import com.example.data.api.toRedditPost
-import com.example.data.api.getUtcFromRedditId
 import com.example.data.api.parseIso8601ToUtc
 import com.example.data.db.*
 import com.example.utils.scaleAndCenterCropBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.async
-import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.InputStream
 import kotlin.random.Random
+
+/**
+ * Thrown when Reddit rate-limits us (HTTP 429) or blocks the request (403), as opposed
+ * to the subreddit genuinely not existing (404). Lets the UI show an honest
+ * "try again in a moment" message instead of a false "does not exist".
+ *
+ * [retryAfterSeconds] comes from Reddit's own `x-ratelimit-reset` header when available,
+ * so the UI can show an accurate countdown and auto-retry when the window resets.
+ */
+class RedditRateLimitedException(
+    message: String,
+    val retryAfterSeconds: Int = RedditRateLimiter.DEFAULT_COOLDOWN_SECONDS
+) : Exception(message)
+
+/**
+ * Records how long Reddit told us to wait, read from response headers by an OkHttp
+ * interceptor (see RedditService). Shared process-wide because the limit is per-IP:
+ * every endpoint draws from the same bucket, so one 429 informs all callers.
+ */
+object RedditRateLimiter {
+    const val DEFAULT_COOLDOWN_SECONDS = 30
+
+    @Volatile
+    private var cooldownUntilMs: Long = 0L
+
+    /** Called by the interceptor on a 429, with the parsed x-ratelimit-reset seconds. */
+    fun noteRateLimited(resetSeconds: Int) {
+        val secs = if (resetSeconds > 0) resetSeconds else DEFAULT_COOLDOWN_SECONDS
+        cooldownUntilMs = System.currentTimeMillis() + secs * 1000L
+    }
+
+    /** Seconds remaining before Reddit's limit resets; 0 if we're clear to request. */
+    fun secondsRemaining(): Int {
+        val remainingMs = cooldownUntilMs - System.currentTimeMillis()
+        return if (remainingMs <= 0) 0 else ((remainingMs + 999) / 1000).toInt()
+    }
+}
+
+/** HTTP 429 (Too Many Requests) or 403 (Forbidden) — Reddit throttling/blocking us. */
+private fun isRateLimit(e: Throwable): Boolean {
+    val code = (e as? retrofit2.HttpException)?.code()
+    return code == 429 || code == 403
+}
+
+private fun rateLimitException(cleanSub: String) = RedditRateLimitedException(
+    "Reddit is rate-limiting requests for r/$cleanSub.",
+    retryAfterSeconds = RedditRateLimiter.secondsRemaining().coerceAtLeast(1)
+)
+
+/**
+ * True when [url] points at an image we can use as a wallpaper. Handles Reddit
+ * preview URLs that carry a query string (e.g. ".jpeg?width=640&s=..."), so the
+ * extension is checked against the path only, and allows Reddit/Imgur image hosts.
+ */
+fun isImageUrl(url: String?): Boolean {
+    if (url == null) return false
+    val path = url.substringBefore('?').lowercase()
+    val hasImageExtension = path.endsWith(".jpg") ||
+        path.endsWith(".png") ||
+        path.endsWith(".jpeg") ||
+        path.endsWith(".webp")
+    val isImageHost = url.contains("i.redd.it") ||
+        url.contains("preview.redd.it") ||
+        url.contains("imgur.com")
+    return hasImageExtension || isImageHost
+}
 
 fun parseRedditRss(xml: String, subreddit: String): List<RedditPost> {
     val entries = xml.split("<entry>").drop(1)
@@ -38,19 +97,24 @@ fun parseRedditRss(xml: String, subreddit: String): List<RedditPost> {
         val contentMatch = Regex("<content type=\"html\">([^<]+)</content>").find(entry)
         val htmlContent = contentMatch?.groupValues?.get(1)?.replace("&lt;", "<")?.replace("&gt;", ">")?.replace("&quot;", "\"")?.replace("&amp;", "&") ?: ""
         
+        // The <img src> is a CROPPED preview.redd.it URL with a query string (~640px),
+        // while the [link] is the clean full-resolution direct image (i.redd.it/...).
+        // Prefer the full-res [link] for the wallpaper itself; fall back to the preview.
         val srcRegex = """src="([^"]+)"""".toRegex()
-        val imageUrlMatch = srcRegex.find(htmlContent)
-        val imageUrl = imageUrlMatch?.groupValues?.get(1)?.replace("&amp;", "&")
-        
+        val previewUrl = srcRegex.find(htmlContent)?.groupValues?.get(1)?.replace("&amp;", "&")
+
         val linkRegex = """<span><a href="([^"]+)">\[link\]</a></span>""".toRegex()
-        val linkMatchObj = linkRegex.find(htmlContent)
-        val outLinkUrl = linkMatchObj?.groupValues?.get(1)?.replace("&amp;", "&")
-        
-        val finalImageUrl = imageUrl ?: outLinkUrl
-        
+        val outLinkUrl = linkRegex.find(htmlContent)?.groupValues?.get(1)?.replace("&amp;", "&")
+
+        // Choose the best full-image URL, then the smaller preview as thumbnail.
+        val finalImageUrl = outLinkUrl?.takeIf { isImageUrl(it) } ?: previewUrl
+        val thumbnailUrl = previewUrl ?: finalImageUrl
+
         val published = Regex("<published>([^<]+)</published>").find(entry)?.groupValues?.get(1)
             ?: Regex("<updated>([^<]+)</updated>").find(entry)?.groupValues?.get(1)
-        val createdUtcVal = parseIso8601ToUtc(published) ?: getUtcFromRedditId(id)
+        // Real timestamp only. If Reddit didn't give us one, leave it null — never
+        // fabricate a date, because that is exactly what made "sort by newest" lie.
+        val createdUtcVal = parseIso8601ToUtc(published)
 
         if (finalImageUrl != null) {
             posts.add(
@@ -59,7 +123,7 @@ fun parseRedditRss(xml: String, subreddit: String): List<RedditPost> {
                     title = title,
                     subreddit = subreddit,
                     url = finalImageUrl,
-                    thumbnail = finalImageUrl,
+                    thumbnail = thumbnailUrl,
                     is_self = false,
                     over_18 = false,
                     permalink = link,
@@ -80,26 +144,9 @@ class WallpaperRepository(
     private val imageDao: ImageDao,
     private val settingsDao: SettingsDao
 ) {
-    private val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-        .build()
-
-    companion object {
-        private val RELATED_SUBREDDITS = mapOf(
-            "illustration" to listOf("DigitalArt", "drawing", "sketches", "painting", "Art"),
-            "digitalart" to listOf("illustration", "drawing", "characterdesign", "conceptart", "Art"),
-            "wallpaper" to listOf("wallpapers", "backgrounds", "Amoledbackgrounds", "iWallpaper", "VerticalWallpapers"),
-            "amoledbackgrounds" to listOf("OledGaming", "wallpaper", "Amoled", "DarkBackgrounds"),
-            "space" to listOf("astrophotography", "SpaceWallpapers", "Astronomy", "Nebula"),
-            "earthporn" to listOf("NatureIsFuckingLit", "LandscapePhotography", "IncredibleIndia", "WildernessBackpacking", "travel"),
-            "phonewallpapers" to listOf("iWallpaper", "VerticalWallpapers", "Amoledbackgrounds", "wallpaper", "backgrounds"),
-            "phonewallpaper" to listOf("iWallpaper", "VerticalWallpapers", "Amoledbackgrounds", "wallpaper", "backgrounds"),
-            "iwallpaper" to listOf("phonewallpapers", "VerticalWallpapers", "Amoledbackgrounds", "wallpaper", "backgrounds"),
-            "verticalwallpapers" to listOf("phonewallpapers", "iWallpaper", "Amoledbackgrounds", "wallpaper", "backgrounds"),
-            "verticalwallpaper" to listOf("phonewallpapers", "iWallpaper", "Amoledbackgrounds", "wallpaper", "backgrounds")
-        )
-    }
+    // Reuse the same client (shared User-Agent + backoff) that the Reddit service uses,
+    // so image downloads are throttled/identified consistently with API calls.
+    private val okHttpClient = RedditService.buildOkHttpClient()
 
     // --- Subreddit Posts Fetching ---
 
@@ -107,95 +154,45 @@ class WallpaperRepository(
         return withContext(Dispatchers.IO) {
             val cleanSub = subreddit.trim().replace("r/", "").replace("/", "").replace(" ", "")
             if (cleanSub.isEmpty()) return@withContext emptyList()
-            var posts: List<RedditPost> = emptyList()
-            try {
-                // Try JSON first if available
-                val responseJson = redditService.getSubredditJson(
-                    subreddit = cleanSub,
-                    sort = "new",
-                    limit = 100,
-                    after = after
-                )
-                posts = responseJson.data?.children?.mapNotNull { it.data } ?: emptyList()
-                if (posts.isEmpty()) throw Exception("Empty JSON response")
-            } catch (jsonEx: Exception) {
-                Log.w("WallpaperRepository", "Reddit JSON failed for r/$cleanSub, falling back to RSS: ${jsonEx.message}")
-                try {
-                    // Fetch raw RSS XML
-                    val rssUrl = "https://www.reddit.com/r/$cleanSub/new.rss?limit=100"
-                    val responseXml = redditService.getSubredditRss(url = rssUrl).string()
-                    posts = parseRedditRss(responseXml, cleanSub)
-                    if (posts.isEmpty()) throw Exception("Empty RSS response data")
-                } catch (e: Exception) {
-                    Log.w("WallpaperRepository", "Reddit RSS failed for r/$cleanSub, falling back to Meme API: ${e.message}")
-                    try {
-                        val fallbackUrl = "https://meme-api.com/gimme/$cleanSub/100"
-                        val memeResponse = redditService.getMemeSubmissions(fallbackUrl)
-                        posts = memeResponse.memes?.map { it.toRedditPost() } ?: emptyList()
-                    } catch (e2: Exception) {
-                        Log.e("WallpaperRepository", "Meme API fallback failed for r/$cleanSub", e2)
-                        if (e is retrofit2.HttpException && e.code() == 404) {
-                            throw Exception("Subreddit r/$cleanSub does not exist or is private.")
-                        } else {
-                            throw Exception("Failed to load posts for r/$cleanSub: ${e.localizedMessage}")
-                        }
-                    }
-                }
-            }
+
+            // RSS-first: /new.rss returns the genuinely newest posts with real <published>
+            // timestamps, and is throttled less aggressively than the .json endpoint.
+            // Throws RedditRateLimitedException on 429/403 so the caller can tell
+            // "throttled" apart from "genuinely empty / doesn't exist".
+            val posts = fetchNewestPosts(cleanSub)
 
             if (posts.isEmpty()) {
                 throw Exception("Subreddit r/$cleanSub does not exist or has no posts.")
             }
 
-            val validPosts = kotlinx.coroutines.coroutineScope {
-                posts.map { post ->
-                    async {
-                        val url = post.url
-                        val isSelf = post.is_self ?: false
-                        val isImage = !isSelf && url != null && (
-                            url.endsWith(".jpg", ignoreCase = true) || 
-                            url.endsWith(".png", ignoreCase = true) || 
-                            url.endsWith(".jpeg", ignoreCase = true) || 
-                            url.endsWith(".webp", ignoreCase = true) ||
-                            url.contains("i.redd.it") ||
-                            url.contains("imgur.com")
-                        )
+            val validPosts = posts.filter { !(it.is_self ?: false) && isImageUrl(it.url) }
+            if (validPosts.isEmpty()) return@withContext emptyList()
 
-                        if (isImage) post else null
-                    }
-                }.awaitAll().filterNotNull()
-            }
-
-            if (validPosts.isEmpty()) {
-                return@withContext emptyList()
-            }
             validPosts.sortedByDescending { it.created_utc ?: 0.0 }
         }
     }
 
-    suspend fun searchRelatedSubreddits(query: String): List<String> {
-        return withContext(Dispatchers.IO) {
-            try {
-                if (query.isBlank()) return@withContext emptyList()
-                val rssUrl = "https://www.reddit.com/search.rss?q=$query"
-                val responseXml = redditService.getSubredditRss(url = rssUrl).string()
-                val posts = parseRedditRss(responseXml, "")
-                
-                // Extract and distinct subreddits from posts
-                val subreddits = posts.mapNotNull { 
-                    val link = it.permalink.orEmpty()
-                    val match = Regex("/r/([^/&]+)(/|$)").find(link)
-                    match?.groupValues?.get(1)
-                }.filter { it.isNotBlank() }
-                 .distinct()
-                 .filter { !it.equals(query, ignoreCase = true) }
-                 .take(5)
-                
-                subreddits
-            } catch (e: Exception) {
-                Log.e("WallpaperRepository", "Error searching subreddits", e)
-                emptyList()
+    /**
+     * Fetches the newest posts for a subreddit via RSS only. The unauthenticated .json
+     * endpoint returns 403 for us every time, so it was never a working fallback — it
+     * only added a request against the per-IP limit. RSS carries real timestamps.
+     *
+     * - Returns an empty list when the endpoint responded but had no image posts.
+     * - Throws [RedditRateLimitedException] (with a real retry-after) on 429/403, so the
+     *   UI never mislabels throttling as "subreddit does not exist".
+     */
+    private suspend fun fetchNewestPosts(cleanSub: String): List<RedditPost> {
+        try {
+            val rssUrl = "https://www.reddit.com/r/$cleanSub/new.rss?limit=100"
+            val responseXml = redditService.getSubredditRss(url = rssUrl).string()
+            return parseRedditRss(responseXml, cleanSub)
+        } catch (e: Exception) {
+            Log.w("WallpaperRepository", "Reddit RSS failed for r/$cleanSub: ${e.message}")
+            if (e is retrofit2.HttpException && e.code() == 404) {
+                throw Exception("Subreddit r/$cleanSub does not exist or is private.")
             }
+            if (isRateLimit(e)) throw rateLimitException(cleanSub)
+            return emptyList()
         }
     }
 
@@ -208,118 +205,48 @@ class WallpaperRepository(
         return withContext(Dispatchers.IO) {
             val cleanSub = subreddit.trim().replace("r/", "").replace("/", "").replace(" ", "")
             if (cleanSub.isEmpty()) return@withContext RedditPostsPage(emptyList(), null)
+
             var posts: List<RedditPost> = emptyList()
             var nextAfter: String? = null
+
+            // RSS ONLY for browsing. The unauthenticated .json endpoint returns 403 for
+            // us every time, so it was never a working fallback — it only doubled the
+            // request count and made rate-limiting worse. RSS supports cursor pagination
+            // via &after=<fullname>&count=<n> and carries real timestamps + true ordering.
             try {
-                // Try JSON first if available (supports native cursor-based pagination!)
-                val responseJson = redditService.getSubredditJson(
-                    subreddit = cleanSub,
-                    sort = sort,
-                    limit = limit,
-                    after = after
-                )
-                posts = responseJson.data?.children?.mapNotNull { it.data } ?: emptyList()
-                nextAfter = responseJson.data?.after
-                if (posts.isEmpty()) throw Exception("Empty JSON response")
-            } catch (jsonEx: Exception) {
-                Log.w("WallpaperRepository", "Reddit sorted JSON failed for r/$cleanSub ($sort), trying RSS: ${jsonEx.message}")
-                try {
-                    val sortParam = when(sort) {
-                        "top" -> "top.rss?t=all"
-                        "hot" -> "hot.rss"
-                        else -> "new.rss"
-                    }
-                    val rssUrl = "https://www.reddit.com/r/$cleanSub/$sortParam?limit=100"
-                    val responseXml = redditService.getSubredditRss(url = rssUrl).string()
-                    posts = parseRedditRss(responseXml, cleanSub)
-                    if (posts.isEmpty()) throw Exception("Empty RSS response")
-                } catch (e: Exception) {
-                    Log.w("WallpaperRepository", "Reddit sorted RSS failed, falling back to Meme API with intelligent pagination: ${e.message}")
-                    try {
-                        val pageIndex = when {
-                            after == null -> 0
-                            after.startsWith("fallback_page_") -> after.substringAfter("fallback_page_").toIntOrNull() ?: 0
-                            else -> 0
-                        }
-                        
-                        val relatedSubs = RELATED_SUBREDDITS[cleanSub.lowercase()] ?: emptyList()
-                        val targetSub = if (pageIndex == 0 || relatedSubs.isEmpty()) {
-                            cleanSub
-                        } else {
-                            relatedSubs.getOrNull((pageIndex - 1) % relatedSubs.size) ?: cleanSub
-                        }
-
-                        // Fetch up to 50 from the target subreddit
-                        val fallbackUrl = "https://meme-api.com/gimme/$targetSub/50"
-                        val memeResponse = redditService.getMemeSubmissions(fallbackUrl)
-                        var fetched = memeResponse.memes?.map { it.toRedditPost() } ?: emptyList()
-
-                        // If it's the very first page and we got very few items, proactively supplement with the first related subreddit!
-                        if (pageIndex == 0 && fetched.size < 12 && relatedSubs.isNotEmpty()) {
-                            try {
-                                val supSub = relatedSubs.first()
-                                val supUrl = "https://meme-api.com/gimme/$supSub/50"
-                                val supResponse = redditService.getMemeSubmissions(supUrl)
-                                val supPosts = supResponse.memes?.map { it.toRedditPost() } ?: emptyList()
-                                fetched = (fetched + supPosts).distinctBy { it.id }
-                            } catch (supEx: Exception) {
-                                Log.w("WallpaperRepository", "Could not fetch supplementary sub: ${supEx.message}")
-                            }
-                        }
-
-                        posts = fetched
-
-                        // Determine the next cursor to allow unlimited scrolling
-                        nextAfter = if (relatedSubs.isNotEmpty()) {
-                            val nextIdx = pageIndex + 1
-                            "fallback_page_$nextIdx"
-                        } else {
-                            // Custom subreddit with no related list: simulate pages
-                            if (pageIndex < 5) {
-                                "fallback_page_${pageIndex + 1}"
-                            } else {
-                                "fallback_page_1" // loop back
-                            }
-                        }
-                    } catch (e2: Exception) {
-                        Log.e("WallpaperRepository", "Meme API sorted fallback failed for r/$cleanSub", e2)
-                        if (e is retrofit2.HttpException && e.code() == 404) {
-                            throw Exception("Subreddit r/$cleanSub does not exist or is private.")
-                        } else {
-                            throw Exception("Failed to load posts for r/$cleanSub: ${e.localizedMessage}")
-                        }
-                    }
+                // Base path per sort, plus any sort-specific query param (top needs a time window).
+                val (feed, sortQuery) = when (sort) {
+                    "top" -> "top.rss" to "t=week&"
+                    "hot" -> "hot.rss" to ""
+                    else -> "new.rss" to ""
                 }
+                val cursor = if (after != null) "&after=$after&count=$limit" else ""
+                val rssUrl = "https://www.reddit.com/r/$cleanSub/$feed?${sortQuery}limit=$limit$cursor"
+                val responseXml = redditService.getSubredditRss(url = rssUrl).string()
+                posts = parseRedditRss(responseXml, cleanSub)
+                // The next cursor is the fullname of the last entry; null when the page
+                // came back empty (no more pages), so the ViewModel stops paging.
+                nextAfter = posts.lastOrNull()?.id
+            } catch (e: Exception) {
+                Log.w("WallpaperRepository", "Reddit sorted RSS failed for r/$cleanSub ($sort): ${e.message}")
+                if (e is retrofit2.HttpException && e.code() == 404) {
+                    throw Exception("Subreddit r/$cleanSub does not exist or is private.")
+                }
+                // Distinguish throttling from a genuine miss so the UI can say
+                // "try again in a moment" rather than a false "does not exist".
+                if (isRateLimit(e)) {
+                    throw rateLimitException(cleanSub)
+                }
+                // Honest failure: no fresh posts, no cursor. Never substitute stale data.
+                return@withContext RedditPostsPage(emptyList(), null)
             }
 
-            if (posts.isEmpty()) {
-                throw Exception("Subreddit r/$cleanSub does not exist or has no posts.")
-            }
+            val validPosts = posts.filter { !(it.is_self ?: false) && isImageUrl(it.url) }
 
-            val validPosts = kotlinx.coroutines.coroutineScope {
-                posts.map { post ->
-                    async {
-                        val url = post.url
-                        val isSelf = post.is_self ?: false
-                        val isImage = !isSelf && url != null && (
-                            url.endsWith(".jpg", ignoreCase = true) ||
-                            url.endsWith(".png", ignoreCase = true) ||
-                            url.endsWith(".jpeg", ignoreCase = true) ||
-                            url.endsWith(".webp", ignoreCase = true) ||
-                            url.contains("i.redd.it") ||
-                            url.contains("imgur.com")
-                        )
-
-                        if (isImage) post else null
-                    }
-                }.awaitAll().filterNotNull()
-            }
-
-            val nextAfterForPage = nextAfter
-            
             if (validPosts.isEmpty()) {
-                // Return empty list but keep pagination cursor to fetch more
-                return@withContext RedditPostsPage(emptyList(), nextAfterForPage)
+                // Keep the cursor so the caller can page past a run of non-image posts,
+                // but only if we actually have more pages to fetch.
+                return@withContext RedditPostsPage(emptyList(), nextAfter)
             }
 
             val sortedResult = when (sort) {
@@ -327,7 +254,7 @@ class WallpaperRepository(
                 "old" -> validPosts.sortedBy { it.created_utc ?: 0.0 }
                 else -> validPosts // Preserve natural feed/API sequence for hot, top, etc.
             }
-            RedditPostsPage(sortedResult, nextAfterForPage)
+            RedditPostsPage(sortedResult, nextAfter)
         }
     }
 
@@ -414,6 +341,40 @@ class WallpaperRepository(
     // --- Wallpaper Rotation Engine ---
 
     /**
+     * Fetches wallpaper candidates from ONE randomly-chosen subreddit (1 request).
+     * Setting a wallpaper only needs one good fetch, so we spend just one request to
+     * stay well within Reddit's ~1-req/30s per-IP limit. If that request is rate-limited,
+     * we wait for the window Reddit reported and retry ONCE.
+     *
+     * Returns (url, subredditName) candidate pairs, or empty if it ultimately failed.
+     */
+    private suspend fun fetchRotationCandidates(
+        context: Context,
+        subName: String
+    ): List<Pair<String, String>> {
+        repeat(2) { attempt ->
+            try {
+                val posts = getSubredditPosts(subName)
+                val valid = posts.mapNotNull { if (it.url != null) it.url to subName else null }
+                com.example.utils.SchedulerLogger.log(context, "Fetched ${valid.size} candidates from r/$subName.")
+                return valid
+            } catch (e: RedditRateLimitedException) {
+                if (attempt == 0) {
+                    val wait = e.retryAfterSeconds.coerceIn(1, 60)
+                    com.example.utils.SchedulerLogger.log(context, "Rate-limited on r/$subName; waiting ${wait}s then retrying once.")
+                    kotlinx.coroutines.delay(wait * 1000L)
+                } else {
+                    com.example.utils.SchedulerLogger.log(context, "Still rate-limited on r/$subName after retry. Keeping current wallpaper.")
+                }
+            } catch (e: Exception) {
+                com.example.utils.SchedulerLogger.log(context, "Failed fetching r/$subName: ${e.message}")
+                return emptyList()
+            }
+        }
+        return emptyList()
+    }
+
+    /**
      * core rotation function called by background Worker or directly by VM.
      * Finds candidates, optionally filters for light backgrounds, downloads, sets target wallpaper, and returns results.
      */
@@ -445,36 +406,10 @@ class WallpaperRepository(
                         com.example.utils.SchedulerLogger.log(context, "No saved pictures available.")
                     }
                 } else if (source == 0) {
-                    // Strictly Favorite Subreddits
-                    if (favoriteSubreddits.isNotEmpty()) {
-                        val selectedSubs = favoriteSubreddits.shuffled().take(2)
-                        for (sub in selectedSubs) {
-                            try {
-                                val posts = getSubredditPosts(sub.name)
-                                val validPosts = posts.mapNotNull { if (it.url != null) it.url to sub.name else null }
-                                candidateUrls.addAll(validPosts)
-                                com.example.utils.SchedulerLogger.log(context, "Fetched ${validPosts.size} candidates from r/${sub.name}.")
-                            } catch (e: Exception) {
-                                val errMsg = "Failed fetching r/${sub.name}: ${e.message}"
-                                Log.e("WallpaperRepository", errMsg)
-                                com.example.utils.SchedulerLogger.log(context, errMsg)
-                            }
-                        }
-                        candidateUrls.shuffle()
-                    } else {
-                        // Fallback to default wallpaper sub if none favorited
-                        try {
-                            val posts = getSubredditPosts("wallpaper")
-                            val validPosts = posts.mapNotNull { if (it.url != null) it.url to "r/wallpaper" else null }
-                            candidateUrls.addAll(validPosts)
-                            candidateUrls.shuffle()
-                            com.example.utils.SchedulerLogger.log(context, "Fetched ${validPosts.size} default candidates from r/wallpaper.")
-                        } catch (e: Exception) {
-                            val errMsg = "Failed fetching r/wallpaper fallback: ${e.message}"
-                            Log.e("WallpaperRepository", errMsg)
-                            com.example.utils.SchedulerLogger.log(context, errMsg)
-                        }
-                    }
+                    // Strictly Favorite Subreddits — pick ONE random sub (1 request).
+                    val sub = favoriteSubreddits.shuffled().firstOrNull()?.name ?: "wallpaper"
+                    candidateUrls.addAll(fetchRotationCandidates(context, sub))
+                    candidateUrls.shuffle()
                 } else {
                     // Both (source == 2)
                     // Blend favorite images and favorite subreddits
@@ -482,38 +417,21 @@ class WallpaperRepository(
                         candidateUrls.addAll(favoriteImages.map { it.url to "Saved Pictures" })
                         candidateUrls.shuffle()
                         com.example.utils.SchedulerLogger.log(context, "Using Saved Pictures (blended). Fetched ${favoriteImages.size} candidates.")
-                    } else if (favoriteSubreddits.isNotEmpty()) {
-                        val selectedSubs = favoriteSubreddits.shuffled().take(2)
-                        for (sub in selectedSubs) {
-                            try {
-                                val posts = getSubredditPosts(sub.name)
-                                val validPosts = posts.mapNotNull { if (it.url != null) it.url to sub.name else null }
-                                candidateUrls.addAll(validPosts)
-                                com.example.utils.SchedulerLogger.log(context, "Fetched ${validPosts.size} candidates from r/${sub.name} (blended).")
-                            } catch (e: Exception) {
-                                val errMsg = "Failed fetching r/${sub.name} (blended): ${e.message}"
-                                Log.e("WallpaperRepository", errMsg)
-                                com.example.utils.SchedulerLogger.log(context, errMsg)
-                            }
-                        }
-                        candidateUrls.shuffle()
                     } else {
-                        try {
-                            val posts = getSubredditPosts("wallpaper")
-                            val validPosts = posts.mapNotNull { if (it.url != null) it.url to "r/wallpaper" else null }
-                            candidateUrls.addAll(validPosts)
-                            candidateUrls.shuffle()
-                            com.example.utils.SchedulerLogger.log(context, "Fetched ${validPosts.size} default candidates from r/wallpaper (blended fallback).")
-                        } catch (e: Exception) {
-                            val errMsg = "Failed fetching r/wallpaper (blended fallback): ${e.message}"
-                            Log.e("WallpaperRepository", errMsg)
-                            com.example.utils.SchedulerLogger.log(context, errMsg)
-                        }
+                        // No saved pictures chosen this time → pick ONE random favorite
+                        // sub (or default), 1 request, retry-aware.
+                        val sub = favoriteSubreddits.shuffled().firstOrNull()?.name ?: "wallpaper"
+                        candidateUrls.addAll(fetchRotationCandidates(context, sub))
+                        candidateUrls.shuffle()
                     }
                 }
 
                 if (candidateUrls.isEmpty()) {
                     Log.e("WallpaperRepository", "No wallpaper candidates found.")
+                    com.example.utils.SchedulerLogger.log(
+                        context,
+                        "No fresh posts available (Reddit throttled or empty). Kept current wallpaper; will retry next interval."
+                    )
                     return@withContext false
                 }
 
@@ -637,10 +555,10 @@ class WallpaperRepository(
     private suspend fun downloadBitmap(url: String): Bitmap? {
         return withContext(Dispatchers.IO) {
             try {
-                // Ensure a safe direct format or use standard connection
+                // User-Agent is injected by the shared client's interceptor, so it stays
+                // consistent with the API calls (see RedditService.buildOkHttpClient).
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "android:com.aistudio.redditwallpapers.qvkpzx:v1.0 (by u/reddit_wallpaper_changer)")
                     .build()
 
                 okHttpClient.newCall(request).execute().use { response ->

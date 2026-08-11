@@ -87,6 +87,7 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val isRotating by viewModel.isRotating.collectAsStateWithLifecycle()
     val uiMessage by viewModel.uiMessage.collectAsStateWithLifecycle()
+    val rotationCountdown by viewModel.rotationCountdown.collectAsStateWithLifecycle()
 
     // Active states and overlays
     val activeDetailSubreddit by viewModel.detailSubreddit.collectAsStateWithLifecycle()
@@ -272,6 +273,7 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                 val detailPosts by viewModel.detailPosts.collectAsStateWithLifecycle()
                 val detailLoading by viewModel.detailLoading.collectAsStateWithLifecycle()
                 val detailError by viewModel.detailError.collectAsStateWithLifecycle()
+                val detailCooldown by viewModel.detailCooldown.collectAsStateWithLifecycle()
 
                 Box(
                     modifier = Modifier
@@ -284,9 +286,10 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                         posts = detailPosts,
                         isLoading = detailLoading,
                         error = detailError,
+                        cooldownSeconds = detailCooldown,
                         favoriteImages = favoriteImages,
                         onSortChange = { viewModel.setDetailSort(it) },
-                        onRefresh = { viewModel.loadMoreDetailPosts(reset = true) },
+                        onRefresh = { viewModel.refreshDetail() },
                         onLoadMore = { viewModel.loadMoreDetailPosts() },
                         onBackClick = { viewModel.exitSubredditDetail() },
                         onImageClick = { post ->
@@ -310,6 +313,67 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                     onToggleFavorite = { post, isFav ->
                         viewModel.toggleImageFavorite(post, isFav)
                     }
+                )
+            }
+
+            // Persistent, swipe-to-dismiss rate-limit countdown banner for MANUAL
+            // rotations. Its text recomposes in place each second (no Toast flicker).
+            if (rotationCountdown > 0) {
+                RateLimitCountdownBanner(
+                    seconds = rotationCountdown,
+                    onDismiss = { viewModel.dismissRotationCountdown() },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(16.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * A persistent banner shown while a manual wallpaper rotation waits out Reddit's
+ * rate-limit window. Updates in place (no flicker) and can be swiped horizontally
+ * to dismiss.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RateLimitCountdownBanner(
+    seconds: Int,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            if (value != SwipeToDismissBoxValue.Settled) {
+                onDismiss(); true
+            } else false
+        }
+    )
+    SwipeToDismissBox(
+        state = dismissState,
+        backgroundContent = {},
+        modifier = modifier
+    ) {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.inverseSurface,
+            tonalElevation = 6.dp,
+            shadowElevation = 6.dp
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.inverseOnSurface
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = "Reddit is busy — retrying in ${seconds}s…",
+                    color = MaterialTheme.colorScheme.inverseOnSurface
                 )
             }
         }
@@ -1978,6 +2042,7 @@ fun SubredditDetailScreen(
     posts: List<RedditPost>,
     isLoading: Boolean,
     error: String?,
+    cooldownSeconds: Int = 0,
     favoriteImages: List<FavoriteImage>,
     onSortChange: (String) -> Unit,
     onRefresh: () -> Unit,
@@ -2049,11 +2114,14 @@ fun SubredditDetailScreen(
                 .fillMaxWidth()
                 .padding(vertical = 4.dp)
         ) {
+            // Only two reliable sorts over Reddit RSS:
+            //  - Newest: real <published> timestamps
+            //  - Hottest: Reddit's own /hot ranking, preserved in native feed order
+            // (Oldest and "Most Viewed" were dropped: RSS has no score, so they
+            //  couldn't sort meaningfully.)
             val sortOptions = listOf(
                 Triple("Newest", "newest", Icons.Default.NewReleases),
-                Triple("Oldest", "oldest", Icons.Default.History),
-                Triple("Hottest", "hot", Icons.Default.Whatshot),
-                Triple("Most Viewed", "top", Icons.Default.Leaderboard)
+                Triple("Hottest", "hot", Icons.Default.Whatshot)
             )
 
             items(sortOptions.size) { index ->
@@ -2097,12 +2165,37 @@ fun SubredditDetailScreen(
             } else if (posts.isEmpty() && !isLoading) {
                 if (error != null) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(48.dp))
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(error, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.error)
+                        if (cooldownSeconds > 0) {
+                            // Rate-limited: show a live countdown; auto-retry fires at zero.
+                            CircularProgressIndicator()
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                "Reddit is busy (rate limit).\nRetrying in ${cooldownSeconds}s…",
+                                textAlign = TextAlign.Center,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(48.dp))
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(error, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.error)
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Button(onClick = onRefresh) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Try again")
+                            }
+                        }
                     }
                 } else {
-                    Text("No pictures found", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("No pictures found", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(onClick = onRefresh) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Refresh")
+                        }
+                    }
                 }
             } else {
                 PullToRefreshBox(

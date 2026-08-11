@@ -2,46 +2,14 @@ package com.example.data.api
 
 import com.squareup.moshi.JsonClass
 
-@JsonClass(generateAdapter = true)
-data class JsonFeedResponse(
-    val title: String?,
-    val items: List<JsonFeedItem>?
-)
-
-@JsonClass(generateAdapter = true)
-data class JsonFeedItem(
-    val guid: String?,
-    val url: String?,
-    val title: String?,
-    val content_html: String?,
-    val date_published: String?,
-    val author: JsonFeedAuthor?
-)
-
-@JsonClass(generateAdapter = true)
-data class JsonFeedAuthor(
-    val name: String?
-)
-
-@JsonClass(generateAdapter = true)
-data class MemeApiResponse(
-    val count: Int,
-    val memes: List<MemeApiPost>?
-)
-
-@JsonClass(generateAdapter = true)
-data class MemeApiPost(
-    val postLink: String?,
-    val subreddit: String?,
-    val title: String?,
-    val url: String?,
-    val nsfw: Boolean?,
-    val spoiler: Boolean?,
-    val author: String?,
-    val ups: Int?,
-    val preview: List<String>?
-)
-
+/**
+ * Parses an ISO-8601 date string (as returned by Reddit RSS <published>/<updated>
+ * and the JSON API) into a UTC epoch-seconds value.
+ *
+ * Returns null when the input is blank or unparseable. Callers MUST treat null as
+ * "unknown timestamp" and never substitute a fabricated value — a real timestamp is
+ * the only thing that makes "sort by newest" trustworthy.
+ */
 fun parseIso8601ToUtc(dateStr: String?): Double? {
     if (dateStr.isNullOrBlank()) return null
     return try {
@@ -56,79 +24,6 @@ fun parseIso8601ToUtc(dateStr: String?): Double? {
             null
         }
     }
-}
-
-fun getUtcFromRedditId(idStr: String): Double {
-    val cleanId = idStr.trim().lowercase().substringAfter("t3_")
-    return try {
-        val idVal = cleanId.toLong(36)
-        // Reddit submissions base36 sequential sequence.
-        // Target: "1ucldg4" (June 22, 2026 14:00 UTC -> 1782143622.0)
-        val targetId = 4013101612L
-        val targetUtc = 1782143622.0
-        val currentUtc = System.currentTimeMillis() / 1000.0
-        val diffInSeconds = (idVal - targetId) * 0.025 // ~40 posts per second across all subreddits
-        val calculated = targetUtc + diffInSeconds
-        if (calculated > currentUtc) {
-            currentUtc
-        } else {
-            calculated
-        }
-    } catch (e: Exception) {
-        // Stable timestamp fallback based on hashcode
-        val seed = cleanId.hashCode().toLong()
-        val randomOffset = Math.abs(seed % 604800) // within last week
-        (System.currentTimeMillis() / 1000.0) - randomOffset
-    }
-}
-
-fun JsonFeedItem.toRedditPost(subredditName: String): RedditPost {
-    val srcRegex = """src="([^"]+)"""".toRegex()
-    val matchResult = content_html?.let { srcRegex.find(it) }
-    var imageUrl = matchResult?.groupValues?.get(1)?.replace("&amp;", "&")
-    
-    val linkRegex = """<span><a href="([^"]+)">\[link\]</a></span>""".toRegex()
-    val linkMatch = content_html?.let { linkRegex.find(it) }
-    val linkUrl = linkMatch?.groupValues?.get(1)
-
-    val idStr = guid ?: url?.hashCode().toString()
-
-    return RedditPost(
-        id = idStr,
-        title = title,
-        subreddit = subredditName,
-        url = imageUrl ?: linkUrl,
-        thumbnail = imageUrl,
-        is_self = false,
-        over_18 = false,
-        permalink = url,
-        created_utc = parseIso8601ToUtc(date_published) ?: getUtcFromRedditId(idStr),
-        author = author?.name,
-        score = 10,
-        preview = null
-    )
-}
-
-fun MemeApiPost.toRedditPost(): RedditPost {
-    val idStr = postLink?.substringAfterLast("/") ?: url?.hashCode().toString()
-    val thumb = if (!preview.isNullOrEmpty()) {
-        preview.getOrNull(2) ?: preview.last()
-    } else url
-
-    return RedditPost(
-        id = idStr,
-        title = title,
-        subreddit = subreddit,
-        url = url,
-        thumbnail = thumb,
-        is_self = false,
-        over_18 = nsfw,
-        permalink = postLink,
-        created_utc = getUtcFromRedditId(idStr),
-        author = author,
-        score = ups,
-        preview = null
-    )
 }
 
 @JsonClass(generateAdapter = true)
@@ -197,6 +92,11 @@ val RedditPost.mediumImageUrl: String
         return url.orEmpty().replace("&amp;", "&")
     }
 
+/**
+ * A page of posts plus the cursor needed to fetch the next page.
+ * [after] is a Reddit fullname (e.g. "t3_abc123") for both RSS and JSON paths;
+ * null means there are no more pages.
+ */
 data class RedditPostsPage(
     val posts: List<RedditPost>,
     val after: String?
