@@ -5,6 +5,7 @@ import com.example.data.repository.isImageUrl
 import com.example.data.repository.parseRedditRss
 import com.example.data.repository.toFullResRedditUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -55,7 +56,8 @@ class RedditRssParsingTest {
         val post = posts.first()
         assertEquals("t3_abc123", post.id)
         assertEquals("A lovely mountain", post.title)
-        assertTrue("image url should be extracted", post.url!!.contains("abc123.jpg"))
+        assertEquals("https://i.redd.it/abc123.jpg", post.url)
+        assertFalse("url must not be a preview", post.url!!.contains("preview.redd.it"))
         // Real timestamp, derived from the same ISO parser (no hardcoded magic epoch).
         assertEquals(parseIso8601ToUtc("2026-08-10T12:00:00+00:00")!!, post.created_utc!!, 0.0)
     }
@@ -181,6 +183,55 @@ class RedditRssParsingTest {
 
         assertEquals(1, posts.size)
         assertEquals("https://i.redd.it/fallbackid.png", posts.first().url)
+    }
+
+    /**
+     * Invariant: post.url (the field used to download and set the wallpaper) must NEVER
+     * contain "preview.redd.it" regardless of what the RSS feed contains. Covers the
+     * three possible feed shapes in one shot:
+     *   A — clean i.redd.it [link] (happy path)
+     *   B — [link] points at comments page, parser falls back to preview src
+     *   C — no [link] at all, only a preview src
+     */
+    @Test
+    fun wallpaperUrlNeverContainsPreviewReddIt() {
+        // Shape A: clean [link] — should use i.redd.it directly
+        val entryA =
+            "&lt;img src=&quot;https://preview.redd.it/aaa.png?width=640&amp;amp;s=x&quot;/&gt; " +
+            "&lt;span&gt;&lt;a href=&quot;https://i.redd.it/aaa.png&quot;&gt;[link]&lt;/a&gt;&lt;/span&gt;"
+
+        // Shape B: [link] is a comment URL (not an image) — parser falls back to preview src,
+        // which must be upgraded to i.redd.it
+        val entryB =
+            "&lt;img src=&quot;https://preview.redd.it/bbb.jpeg?width=640&amp;amp;s=y&quot;/&gt; " +
+            "&lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/x/comments/bbb/title/&quot;&gt;[link]&lt;/a&gt;&lt;/span&gt;"
+
+        // Shape C: no [link] span at all, only a preview src — must be upgraded
+        val entryC =
+            "&lt;img src=&quot;https://preview.redd.it/ccc.webp?width=640&amp;amp;s=z&quot;/&gt;"
+
+        fun makeEntry(id: String, content: String) = """
+            <entry>
+              <id>$id</id><title>Post $id</title>
+              <published>2026-08-13T00:00:00Z</published>
+              <content type="html">$content</content>
+            </entry>
+        """.trimIndent()
+
+        val xml = "<feed>${makeEntry("t3_a", entryA)}${makeEntry("t3_b", entryB)}${makeEntry("t3_c", entryC)}</feed>"
+        val posts = parseRedditRss(xml, "test")
+
+        assertEquals("expected 3 posts", 3, posts.size)
+        posts.forEach { post ->
+            assertFalse(
+                "post.url must never contain preview.redd.it (got: ${post.url})",
+                post.url?.contains("preview.redd.it") == true
+            )
+            assertTrue(
+                "post.url must start with https://i.redd.it (got: ${post.url})",
+                post.url?.startsWith("https://i.redd.it/") == true
+            )
+        }
     }
 
     @Test
