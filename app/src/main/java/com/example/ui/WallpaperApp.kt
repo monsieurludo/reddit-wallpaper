@@ -312,7 +312,8 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                     onDismiss = { fullViewPostIndex = null },
                     onToggleFavorite = { post, isFav ->
                         viewModel.toggleImageFavorite(post, isFav)
-                    }
+                    },
+                    onWallpaperSet = { url, sub -> viewModel.setCurrentWallpaper(url, sub) }
                 )
             }
 
@@ -1838,7 +1839,8 @@ fun WallpaperPreviewDialog(
     subreddit: String,
     isFavorite: Boolean,
     onDismiss: () -> Unit,
-    onToggleFavorite: () -> Unit
+    onToggleFavorite: () -> Unit,
+    onWallpaperSet: (String, String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     var isOperating by remember { mutableStateOf(false) }
@@ -1954,6 +1956,7 @@ fun WallpaperPreviewDialog(
                                                 if (croppedBitmap != bitmap) {
                                                     croppedBitmap.recycle()
                                                 }
+                                                onWallpaperSet(url, subreddit)
                                                 Toast.makeText(context, "System (Home) wallpaper set successfully!", Toast.LENGTH_SHORT).show()
                                             } else {
                                                 Toast.makeText(context, "Could not load image resource.", Toast.LENGTH_SHORT).show()
@@ -1999,6 +2002,7 @@ fun WallpaperPreviewDialog(
                                                 if (croppedBitmap != bitmap) {
                                                     croppedBitmap.recycle()
                                                 }
+                                                onWallpaperSet(url, subreddit)
                                                 Toast.makeText(context, "Lock screen wallpaper set successfully!", Toast.LENGTH_SHORT).show()
                                             } else {
                                                 Toast.makeText(context, "Could not load image resource.", Toast.LENGTH_SHORT).show()
@@ -2255,7 +2259,8 @@ fun FullViewPagerScreen(
     initialIndex: Int,
     favoriteImages: List<FavoriteImage>,
     onDismiss: () -> Unit,
-    onToggleFavorite: (RedditPost, Boolean) -> Unit
+    onToggleFavorite: (RedditPost, Boolean) -> Unit,
+    onWallpaperSet: (String, String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2465,6 +2470,7 @@ fun FullViewPagerScreen(
                                                                 if (croppedBitmap != bitmap) {
                                                                     croppedBitmap.recycle()
                                                                 }
+                                                                onWallpaperSet(post.url.orEmpty(), post.subreddit.orEmpty())
                                                                 Toast.makeText(context, "$targetLabel wallpaper set successfully!", Toast.LENGTH_SHORT).show()
                                                             } else {
                                                                 Toast.makeText(context, "Could not load image resource.", Toast.LENGTH_SHORT).show()

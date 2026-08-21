@@ -3,6 +3,7 @@ package com.example.data
 import com.example.data.api.parseIso8601ToUtc
 import com.example.data.repository.isImageUrl
 import com.example.data.repository.parseRedditRss
+import com.example.data.repository.toFullResRedditUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -137,6 +138,49 @@ class RedditRssParsingTest {
         assertTrue(isImageUrl("https://i.imgur.com/abc.jpg"))
         assertEquals(false, isImageUrl("https://www.reddit.com/r/wallpaper/comments/abc/x/"))
         assertEquals(false, isImageUrl(null))
+    }
+
+    @Test
+    fun upgradesPreviewUrlToFullResolution() {
+        // The cropped preview and full-res original share the same image ID.
+        assertEquals(
+            "https://i.redd.it/abc123.png",
+            toFullResRedditUrl("https://preview.redd.it/abc123.png?width=640&crop=smart&auto=webp&s=deadbeef")
+        )
+        // Already full-res / unrelated URLs pass through unchanged.
+        assertEquals("https://i.redd.it/xyz.jpeg", toFullResRedditUrl("https://i.redd.it/xyz.jpeg"))
+        assertEquals("https://i.imgur.com/x.jpg", toFullResRedditUrl("https://i.imgur.com/x.jpg"))
+        // External previews have no i.redd.it original, so leave them alone.
+        assertEquals(
+            "https://external-preview.redd.it/x.jpg?s=y",
+            toFullResRedditUrl("https://external-preview.redd.it/x.jpg?s=y")
+        )
+        assertNull(toFullResRedditUrl(null))
+    }
+
+    @Test
+    fun fallbackToPreviewStillYieldsFullResUrl() {
+        // A post whose [link] is NOT a direct image (so the parser falls back to the
+        // preview src) must still produce a full-res i.redd.it wallpaper URL.
+        val rawContent =
+            "&lt;a href=&quot;https://www.reddit.com/r/x/comments/abc/&quot;&gt; " +
+            "&lt;img src=&quot;https://preview.redd.it/fallbackid.png?width=640&amp;amp;s=zzz&quot; /&gt;&lt;/a&gt; " +
+            "&lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/x/comments/abc/&quot;&gt;[link]&lt;/a&gt;&lt;/span&gt;"
+        val xml = """
+            <feed>
+              <entry>
+                <id>t3_fb</id>
+                <title>Fallback post</title>
+                <published>2026-08-13T00:00:00Z</published>
+                <content type="html">$rawContent</content>
+              </entry>
+            </feed>
+        """.trimIndent()
+
+        val posts = parseRedditRss(xml, "x")
+
+        assertEquals(1, posts.size)
+        assertEquals("https://i.redd.it/fallbackid.png", posts.first().url)
     }
 
     @Test

@@ -84,6 +84,26 @@ fun isImageUrl(url: String?): Boolean {
     return hasImageExtension || isImageHost
 }
 
+/**
+ * Upgrades a Reddit thumbnail/preview URL to the full-resolution original.
+ *
+ * A cropped preview like
+ *   https://preview.redd.it/ID.png?width=640&crop=smart&auto=webp&s=...
+ * shares its image ID with the full-res original
+ *   https://i.redd.it/ID.png
+ * so we just swap the host to i.redd.it and strip the query string. External previews
+ * (external-preview.redd.it) are third-party thumbnails with no i.redd.it original, so
+ * we leave those untouched. Non-preview URLs pass through unchanged.
+ */
+fun toFullResRedditUrl(url: String?): String? {
+    if (url == null) return null
+    if (!url.contains("preview.redd.it")) return url
+    if (url.contains("external-preview.redd.it")) return url
+    return url
+        .replace("preview.redd.it", "i.redd.it")
+        .substringBefore('?')
+}
+
 fun parseRedditRss(xml: String, subreddit: String): List<RedditPost> {
     val entries = xml.split("<entry>").drop(1)
     val posts = mutableListOf<RedditPost>()
@@ -107,7 +127,10 @@ fun parseRedditRss(xml: String, subreddit: String): List<RedditPost> {
         val outLinkUrl = linkRegex.find(htmlContent)?.groupValues?.get(1)?.replace("&amp;", "&")
 
         // Choose the best full-image URL, then the smaller preview as thumbnail.
-        val finalImageUrl = outLinkUrl?.takeIf { isImageUrl(it) } ?: previewUrl
+        // If we fall back to the cropped preview, upgrade it to the full-res i.redd.it
+        // original (same image ID) so wallpapers are never the low-res 640px crop.
+        val finalImageUrl = (outLinkUrl?.takeIf { isImageUrl(it) } ?: previewUrl)
+            ?.let { toFullResRedditUrl(it) }
         val thumbnailUrl = previewUrl ?: finalImageUrl
 
         val published = Regex("<published>([^<]+)</published>").find(entry)?.groupValues?.get(1)
@@ -458,7 +481,10 @@ class WallpaperRepository(
                 var attempts = 0
 
                 for (candidate in finalCandidates) {
-                    val (url, sourceName) = candidate
+                    val (rawUrl, sourceName) = candidate
+                    // Defense-in-depth: upgrade any preview.redd.it URL (e.g. from an
+                    // older favorite/history entry) to full-res before downloading.
+                    val url = toFullResRedditUrl(rawUrl) ?: rawUrl
                     attempts++
                     if (attempts > maxAttempts) break
 

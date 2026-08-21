@@ -439,6 +439,30 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
         _uiMessage.value = null
     }
 
+    /**
+     * Records a manually-set wallpaper so the Scheduler screen shows it as the current
+     * wallpaper, matching what the automatic rotation records. Also prepends it to the
+     * history list (capped at 10) like rotateWallpaper does.
+     */
+    fun setCurrentWallpaper(url: String, subreddit: String) {
+        if (url.isBlank()) return
+        viewModelScope.launch {
+            val current = settings.value
+            val newHistory = (listOf(url) + current.historyUrls.split(",").filter { it.isNotBlank() })
+                .distinct()
+                .take(10)
+                .joinToString(",")
+            repository.saveSettings(
+                current.copy(
+                    currentWallpaperUrl = url,
+                    currentWallpaperSubreddit = subreddit,
+                    lastUpdateTime = System.currentTimeMillis(),
+                    historyUrls = newHistory
+                )
+            )
+        }
+    }
+
     private fun scheduleWallpaperWorker(settings: Settings, resetSchedule: Boolean = false) {
         WallpaperWorker.scheduleWallpaperWorker(getApplication(), settings, resetSchedule)
     }
