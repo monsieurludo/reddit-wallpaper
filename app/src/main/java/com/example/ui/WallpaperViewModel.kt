@@ -234,7 +234,10 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
             // If Reddit's per-IP window is already closed, count down via a PERSISTENT
             // in-place banner (rotationCountdown) rather than re-firing a Toast every
             // second (which caused the flicker). The user can swipe the banner away.
-            var wait = com.example.data.repository.RedditRateLimiter.secondsRemaining()
+            // "Saved Pics" (wallpaperSource == 1) never touches Reddit, so it must not
+            // wait on Reddit's rate-limit window: update immediately from a random favourite.
+            val usesReddit = settings.value.wallpaperSource != 1
+            var wait = if (usesReddit) com.example.data.repository.RedditRateLimiter.secondsRemaining() else 0
             while (wait > 0 && !_rotationCountdownDismissed.value) {
                 _rotationCountdown.value = wait
                 kotlinx.coroutines.delay(1000)
