@@ -60,6 +60,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.imageLoader
 import coil.request.ImageRequest
 import com.example.R
 import com.example.data.api.RedditPost
@@ -1945,7 +1946,7 @@ fun WallpaperPreviewDialog(
                                                 .allowHardware(false) // Decode on CPU to write to wallpaper
                                                 .build()
                                             
-                                            val result = coil.ImageLoader(context).execute(loader)
+                                            val result = context.imageLoader.execute(loader)
                                             val drawable = result.drawable
                                             if (drawable != null) {
                                                 val bitmap = (drawable as android.graphics.drawable.BitmapDrawable).bitmap
@@ -1991,7 +1992,7 @@ fun WallpaperPreviewDialog(
                                                 .allowHardware(false)
                                                 .build()
                                             
-                                            val result = coil.ImageLoader(context).execute(loader)
+                                            val result = context.imageLoader.execute(loader)
                                             val drawable = result.drawable
                                             if (drawable != null) {
                                                 val bitmap = (drawable as android.graphics.drawable.BitmapDrawable).bitmap
@@ -2455,7 +2456,7 @@ fun FullViewPagerScreen(
                                                                 .data(post.url.orEmpty())
                                                                 .allowHardware(false)
                                                                 .build()
-                                                            val result = coil.ImageLoader(context).execute(loader)
+                                                            val result = context.imageLoader.execute(loader)
                                                             val drawable = result.drawable
                                                             if (drawable != null) {
                                                                 val bitmap = (drawable as android.graphics.drawable.BitmapDrawable).bitmap
