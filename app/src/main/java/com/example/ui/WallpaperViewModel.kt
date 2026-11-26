@@ -59,12 +59,20 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    /** Photos currently shown on Explore for [exploreCategory]. */
-    private val _searchState = MutableStateFlow<UiState<List<UnsplashPhoto>>>(UiState.Idle)
-    val searchState: StateFlow<UiState<List<UnsplashPhoto>>> = _searchState.asStateFlow()
+    // Latest-wins loaders (see Browsers.kt): no stale responses, no retry loops.
+    private val explore = ExploreBrowser(viewModelScope, { settings.value.allowLandscape }) { ref, landscape ->
+        feed.loadPage(ref, 1, "latest", landscape)
+    }
+    private val detail = DetailBrowser(
+        viewModelScope,
+        { settings.value.allowLandscape },
+        { ref, page, order, landscape -> feed.loadPage(ref, page, order, landscape) },
+        { _uiMessage.value = it }
+    )
 
-    private val _exploreCategory = MutableStateFlow(CategoryRef("topic", "wallpapers", MediaType.PHOTOS))
-    val exploreCategory: StateFlow<CategoryRef> = _exploreCategory.asStateFlow()
+    /** Photos currently shown on Explore for [exploreCategory]. */
+    val searchState: StateFlow<UiState<List<UnsplashPhoto>>> = explore.state
+    val exploreCategory: StateFlow<CategoryRef> = explore.category
 
     private val _topics = MutableStateFlow<List<UnsplashTopicDto>>(CURATED_TOPICS)
     val topics: StateFlow<List<UnsplashTopicDto>> = _topics.asStateFlow()
@@ -73,29 +81,12 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
     val quota: StateFlow<QuotaState> = UnsplashRateLimiter.quota
 
     // Category Detail Screen States
-    private val _detailCategory = MutableStateFlow<CategoryRef?>(null)
-    val detailCategory: StateFlow<CategoryRef?> = _detailCategory.asStateFlow()
-
-    private val _detailOrder = MutableStateFlow("latest") // latest, popular
-    val detailOrder: StateFlow<String> = _detailOrder.asStateFlow()
-
-    private val _detailPhotos = MutableStateFlow<List<UnsplashPhoto>>(emptyList())
-    val detailPhotos: StateFlow<List<UnsplashPhoto>> = _detailPhotos.asStateFlow()
-
-    private val _detailLoading = MutableStateFlow(false)
-    val detailLoading: StateFlow<Boolean> = _detailLoading.asStateFlow()
-
-    private val _detailError = MutableStateFlow<String?>(null)
-    val detailError: StateFlow<String?> = _detailError.asStateFlow()
-
-    // Seconds until the hourly limit resets; 0 when clear. Drives the "retry in" text and an
-    // auto-retry at zero.
-    private val _detailCooldown = MutableStateFlow(0)
-    val detailCooldown: StateFlow<Int> = _detailCooldown.asStateFlow()
-    private var cooldownJob: kotlinx.coroutines.Job? = null
-
-    private var detailPage = 0
-    private var detailHasMore = true
+    val detailCategory: StateFlow<CategoryRef?> = detail.category
+    val detailOrder: StateFlow<String> = detail.order
+    val detailPhotos: StateFlow<List<UnsplashPhoto>> = detail.photos
+    val detailLoading: StateFlow<Boolean> = detail.isLoading
+    val detailError: StateFlow<String?> = detail.error
+    val detailCooldown: StateFlow<Int> = detail.cooldownSeconds
 
     val favoriteCategories: StateFlow<List<FavoriteCategory>> = repository.getFavoriteCategories()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -114,7 +105,11 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         viewModelScope.launch { _topics.value = feed.loadTopics() }
-        browse(_exploreCategory.value)
+        viewModelScope.launch {
+            // `settings` still holds its default until the DB emits; wait for the saved rule before the first load.
+            repository.getSettingsFlow().first()
+            explore.browse(explore.category.value)
+        }
     }
 
     fun setSearchQuery(query: String) {
@@ -122,39 +117,18 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     /** Explore: load the first page of a topic or keyword. */
-    fun browse(category: CategoryRef) {
-        _exploreCategory.value = category
-        viewModelScope.launch {
-            _searchState.value = UiState.Loading
-            try {
-                val page = feed.loadPage(category, 1, "latest", settings.value.allowLandscape)
-                _searchState.value = if (page.photos.isEmpty()) {
-                    UiState.Error("No wallpapers found in ${category.label} that match your quality settings.")
-                } else UiState.Success(page.photos)
-            } catch (e: Exception) {
-                Log.w("WallpaperViewModel", "Explore load failed: ${e.message}")
-                _searchState.value = UiState.Error(unsplashErrorMessage(e, "Failed to load ${category.label}."))
-            }
-        }
-    }
+    fun browse(category: CategoryRef) = explore.browse(category)
 
     fun search(keyword: String) {
         val q = keyword.trim()
         if (q.isEmpty()) return
-        browse(CategoryRef("search", q, _exploreCategory.value.media))
+        explore.browse(CategoryRef("search", q, explore.category.value.media))
     }
 
     fun setExploreMedia(media: MediaType) {
-        val current = _exploreCategory.value
+        val current = explore.category.value
         if (current.media == media) return
-        browse(current.copy(media = media))
-    }
-
-    /** Cached pages were filtered with the old quality rule; drop them and reload what is on screen. */
-    fun onQualityRuleChanged() {
-        feed.clearCache()
-        browse(_exploreCategory.value)
-        if (_detailCategory.value != null) loadFirstDetailPage()
+        explore.browse(current.copy(media = media))
     }
 
     fun toggleCategoryFavorite(ref: CategoryRef, isFav: Boolean) {
@@ -226,6 +200,13 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
                 newSettings.onlyWifi != oldSettings.onlyWifi
         viewModelScope.launch {
             repository.saveSettings(newSettings)
+            if (newSettings.allowLandscape != oldSettings.allowLandscape) {
+                // Cached pages and what is on screen were filtered with the old rule. The new value is
+                // already stored (and settings.value follows), so reload only now.
+                feed.clearCache()
+                explore.reload()
+                if (detail.category.value != null) detail.refresh()
+            }
             WallpaperWorker.scheduleWallpaperWorker(getApplication(), newSettings, resetSchedule = needsReset)
         }
     }
@@ -269,105 +250,22 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun enterCategoryDetail(ref: CategoryRef) {
-        _detailCategory.value = ref
-        _detailOrder.value = "latest"
-        _detailError.value = null
-        loadFirstDetailPage()
-    }
+    fun enterCategoryDetail(ref: CategoryRef) = detail.open(ref)
 
-    fun exitCategoryDetail() {
-        cooldownJob?.cancel()
-        _detailCooldown.value = 0
-        _detailCategory.value = null
-        _detailPhotos.value = emptyList()
-    }
+    fun exitCategoryDetail() = detail.close()
 
-    fun setDetailOrder(order: String) {
-        if (_detailOrder.value == order) return
-        _detailOrder.value = order
-        _detailError.value = null
-        loadFirstDetailPage()
-    }
+    fun setDetailOrder(order: String) = detail.setOrder(order)
 
     /** Photos <-> Illustrations switch inside the detail view. */
-    fun setDetailMedia(media: MediaType) {
-        val current = _detailCategory.value ?: return
-        if (current.media == media) return
-        _detailCategory.value = current.copy(media = media)
-        _detailError.value = null
-        loadFirstDetailPage()
-    }
+    fun setDetailMedia(media: MediaType) = detail.setMedia(media)
 
     /** User-initiated hard refresh: drops cached pages and re-fetches the first page. */
     fun refreshDetail() {
-        if (_detailCategory.value == null) return
         feed.clearCache()
-        _detailError.value = null
-        loadFirstDetailPage()
+        detail.refresh()
     }
 
-    private fun loadFirstDetailPage() {
-        _detailPhotos.value = emptyList()
-        detailPage = 0
-        detailHasMore = true
-        loadMoreDetailPhotos(reset = true)
-    }
-
-    fun loadMoreDetailPhotos(reset: Boolean = false) {
-        val ref = _detailCategory.value ?: return
-        if (_detailLoading.value) return
-        if (!reset && !detailHasMore) return
-
-        _detailLoading.value = true
-        _detailError.value = null
-        val order = _detailOrder.value
-
-        viewModelScope.launch {
-            try {
-                val result = feed.loadPage(ref, detailPage + 1, order, settings.value.allowLandscape)
-                // The feed may have skipped a fully-filtered page, so trust the page it reports.
-                detailPage = result.page
-                detailHasMore = result.hasMore
-                val combined = if (reset) result.photos else _detailPhotos.value + result.photos
-                _detailPhotos.value = combined.distinctBy { it.id }
-                if (_detailPhotos.value.isEmpty()) {
-                    _detailError.value = "No wallpapers found in ${ref.label} that match your quality settings."
-                }
-            } catch (e: UnsplashRateLimitedException) {
-                Log.w("WallpaperViewModel", "Unsplash limit reached; resets in ${e.retryAfterSeconds}s")
-                if (_detailPhotos.value.isEmpty()) {
-                    _detailError.value = unsplashErrorMessage(e, "Rate limited")
-                    startCooldownThenRetry(e.retryAfterSeconds)
-                }
-            } catch (e: Exception) {
-                Log.e("WallpaperViewModel", "Error loading detail photos: ${e.message}")
-                if (_detailPhotos.value.isEmpty()) {
-                    _detailError.value = unsplashErrorMessage(e, "Failed loading photos")
-                }
-            } finally {
-                _detailLoading.value = false
-            }
-        }
-    }
-
-    /** Counts down to the hourly reset (updating [detailCooldown]) then retries the first page once. */
-    private fun startCooldownThenRetry(seconds: Int) {
-        cooldownJob?.cancel()
-        cooldownJob = viewModelScope.launch {
-            var remaining = seconds.coerceAtLeast(1)
-            while (remaining > 0) {
-                _detailCooldown.value = remaining
-                kotlinx.coroutines.delay(1000)
-                remaining--
-            }
-            _detailCooldown.value = 0
-            if (_detailCategory.value != null && _detailPhotos.value.isEmpty()) {
-                _detailError.value = null
-                loadMoreDetailPhotos(reset = true)
-            }
-        }
-    }
+    fun loadMoreDetailPhotos() = detail.loadMore()
 
     fun clearUiMessage() {
         _uiMessage.value = null

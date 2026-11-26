@@ -225,13 +225,7 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                 3 -> SettingsScreen(
                     settings = settings,
                     quota = quota,
-                    onSettingsChanged = {
-                        if (it.allowLandscape != settings.allowLandscape) {
-                            // Quality rules changed: cached pages were filtered with the old rule.
-                            viewModel.onQualityRuleChanged()
-                        }
-                        viewModel.updateSettings(it)
-                    },
+                    onSettingsChanged = { viewModel.updateSettings(it) },
                     onExportBackup = { viewModel.exportBackup(it) },
                     onImportBackup = { json, onSuccess, onError -> viewModel.importBackup(json, onSuccess, onError) }
                 )

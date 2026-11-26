@@ -51,7 +51,8 @@ class WallpaperWorker(
             if (settings.isRotationEnabled) {
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
                     kotlinx.coroutines.delay(5000)
-                    scheduleWallpaperWorker(applicationContext, settings, resetSchedule = true)
+                    // A failed run must not look "overdue" or it would retry every few seconds.
+                    scheduleWallpaperWorker(applicationContext, settings, resetSchedule = true, afterFailure = !success)
                 }
             }
 
@@ -116,7 +117,7 @@ class WallpaperWorker(
                 if (settings.isRotationEnabled) {
                     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
                         kotlinx.coroutines.delay(5000)
-                        scheduleWallpaperWorker(applicationContext, settings, resetSchedule = true)
+                        scheduleWallpaperWorker(applicationContext, settings, resetSchedule = true, afterFailure = true)
                     }
                 }
             } catch (reschedEx: Exception) {
@@ -131,7 +132,12 @@ class WallpaperWorker(
         /** Pre-Unsplash name; cancelled on every (re)schedule so upgrades never double-schedule. */
         const val LEGACY_WORK_NAME = "RedditWallpaperRotation"
 
-        fun scheduleWallpaperWorker(context: Context, settings: Settings, resetSchedule: Boolean = false) {
+        fun scheduleWallpaperWorker(
+            context: Context,
+            settings: Settings,
+            resetSchedule: Boolean = false,
+            afterFailure: Boolean = false
+        ) {
             val workManager = WorkManager.getInstance(context)
 
             if (!settings.isRotationEnabled) {
@@ -152,50 +158,15 @@ class WallpaperWorker(
                 .setRequiredNetworkType(networkType)
                 .build()
 
-            var runImmediately = false
-            var debugReason = ""
-
-            // Calculate delay: if preferredScheduleHour is enabled (0-23), align next run
-            // with that hour and minute. Otherwise, default delay is the set interval.
-            val initialDelaySeconds: Long = if (settings.preferredScheduleHour in 0..23) {
-                val calendar = java.util.Calendar.getInstance()
-                val targetCalendar = java.util.Calendar.getInstance().apply {
-                    set(java.util.Calendar.HOUR_OF_DAY, settings.preferredScheduleHour)
-                    set(java.util.Calendar.MINUTE, settings.preferredScheduleMinute)
-                    set(java.util.Calendar.SECOND, 0)
-                    set(java.util.Calendar.MILLISECOND, 0)
-                }
-                
-                // If target calendar is in the past, or less than 1 minute in the future
-                if (targetCalendar.before(calendar) || (targetCalendar.timeInMillis - calendar.timeInMillis < 60_000)) {
-                    // Check if we missed today's run (i.e. lastUpdateTime is before today's target time)
-                    if (settings.lastUpdateTime < targetCalendar.timeInMillis) {
-                        runImmediately = true
-                        debugReason = "Missed today's preferred update at ${settings.preferredScheduleHour}:${String.format("%02d", settings.preferredScheduleMinute)}"
-                        0L
-                    } else {
-                        // Already updated today, target tomorrow
-                        targetCalendar.add(java.util.Calendar.DAY_OF_YEAR, 1)
-                        val diffMs = targetCalendar.timeInMillis - calendar.timeInMillis
-                        (diffMs / 1000).coerceAtLeast(0L)
-                    }
-                } else {
-                    val diffMs = targetCalendar.timeInMillis - calendar.timeInMillis
-                    (diffMs / 1000).coerceAtLeast(0L)
-                }
-            } else {
-                val currentMs = System.currentTimeMillis()
-                val elapsedMs = currentMs - settings.lastUpdateTime
-                val intervalMs = settings.intervalHours.toLong() * 3600 * 1000L
-                if (elapsedMs >= intervalMs && settings.lastUpdateTime > 0) {
-                    runImmediately = true
-                    debugReason = "Interval of ${settings.intervalHours}h elapsed"
-                    0L
-                } else {
-                    val remainingMs = intervalMs - elapsedMs
-                    (remainingMs / 1000).coerceAtLeast(0L)
-                }
-            }
+            val decision = computeSchedule(
+                settings,
+                System.currentTimeMillis(),
+                afterFailure = afterFailure,
+                cooldownSeconds = com.example.data.repository.UnsplashRateLimiter.secondsRemaining()
+            )
+            val runImmediately = decision.runImmediately
+            val debugReason = decision.reason
+            val initialDelaySeconds = decision.delaySeconds
 
             val oneTimeWorkRequest = OneTimeWorkRequestBuilder<WallpaperWorker>()
                 .setConstraints(constraints)
