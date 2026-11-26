@@ -15,6 +15,19 @@ data class FavoriteSubreddit(
     val addedAt: Long = System.currentTimeMillis()
 )
 
+/**
+ * A saved Unsplash source: an editorial topic or a search keyword.
+ * [slug] is "$type:$mediaType:$key" so the same keyword can be saved for photos and illustrations.
+ */
+@Entity(tableName = "favorite_categories")
+data class FavoriteCategory(
+    @PrimaryKey val slug: String,
+    val title: String,
+    val type: String,      // "topic" or "search"
+    val mediaType: String, // "photos" or "illustrations"
+    val addedAt: Long = System.currentTimeMillis()
+)
+
 @Entity(tableName = "favorite_images")
 data class FavoriteImage(
     @PrimaryKey val id: String, // Reddit post ID
@@ -22,7 +35,10 @@ data class FavoriteImage(
     val subreddit: String,
     val url: String,
     val thumbnailUrl: String,
-    val addedAt: Long = System.currentTimeMillis()
+    val addedAt: Long = System.currentTimeMillis(),
+    val authorName: String = "",
+    val authorUrl: String = "",
+    val downloadLocationUrl: String = ""
 )
 
 @Entity(tableName = "settings")
@@ -41,7 +57,8 @@ data class Settings(
     val historyUrls: String = "", // Comma-separated history of max 10 URLs
     val blockedUrls: String = "", // Comma-separated list of blocked URLs
     val preferredScheduleHour: Int = -1, // Preferred hour of day (0-23) for rotation, -1 for disabled
-    val preferredScheduleMinute: Int = 0 // Preferred minute of hour (0-59) for rotation
+    val preferredScheduleMinute: Int = 0, // Preferred minute of hour (0-59) for rotation
+    val allowLandscape: Boolean = true // Accept landscape photos (center-cropped) in feeds and rotation
 )
 
 // --- DAOs ---
@@ -62,6 +79,24 @@ interface SubredditDao {
 
     @Query("SELECT EXISTS(SELECT 1 FROM favorite_subreddits WHERE name = :name)")
     fun isSubredditFavorite(name: String): Flow<Boolean>
+}
+
+@Dao
+interface CategoryDao {
+    @Query("SELECT * FROM favorite_categories ORDER BY addedAt DESC")
+    fun getFavoriteCategories(): Flow<List<FavoriteCategory>>
+
+    @Query("SELECT * FROM favorite_categories")
+    suspend fun getFavoriteCategoriesList(): List<FavoriteCategory>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCategory(category: FavoriteCategory)
+
+    @Delete
+    suspend fun deleteCategory(category: FavoriteCategory)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM favorite_categories WHERE slug = :slug)")
+    fun isCategoryFavorite(slug: String): Flow<Boolean>
 }
 
 @Dao
@@ -97,12 +132,13 @@ interface SettingsDao {
 // --- Room Database ---
 
 @Database(
-    entities = [FavoriteSubreddit::class, FavoriteImage::class, Settings::class],
-    version = 6,
+    entities = [FavoriteSubreddit::class, FavoriteCategory::class, FavoriteImage::class, Settings::class],
+    version = 7,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun subredditDao(): SubredditDao
+    abstract fun categoryDao(): CategoryDao
     abstract fun imageDao(): ImageDao
     abstract fun settingsDao(): SettingsDao
 
@@ -124,6 +160,23 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v6 → v7 (Reddit → Unsplash): additive only. Adds the categories table, author
+         * fields on saved pictures and the landscape setting; every existing row survives.
+         */
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS favorite_categories (slug TEXT NOT NULL, title TEXT NOT NULL, " +
+                        "type TEXT NOT NULL, mediaType TEXT NOT NULL, addedAt INTEGER NOT NULL, PRIMARY KEY(slug))"
+                )
+                db.execSQL("ALTER TABLE favorite_images ADD COLUMN authorName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE favorite_images ADD COLUMN authorUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE favorite_images ADD COLUMN downloadLocationUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE settings ADD COLUMN allowLandscape INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -131,7 +184,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "wallpaper_manager_db"
                 )
-                .addMigrations(MIGRATION_3_6)
+                .addMigrations(MIGRATION_3_6, MIGRATION_6_7)
                 .build()
                 INSTANCE = instance
                 instance
