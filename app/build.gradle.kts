@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
@@ -18,6 +20,16 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    // Unsplash key: local.properties (gitignored) or the environment; empty builds still compile.
+    val localProps = Properties().apply {
+      val f = rootProject.file("local.properties")
+      if (f.exists()) f.inputStream().use { load(it) }
+    }
+    val unsplashKey = localProps.getProperty("UNSPLASH_ACCESS_KEY")
+      ?: System.getenv("UNSPLASH_ACCESS_KEY")
+      ?: ""
+    buildConfigField("String", "UNSPLASH_ACCESS_KEY", "\"${unsplashKey.trim()}\"")
   }
 
   signingConfigs {
