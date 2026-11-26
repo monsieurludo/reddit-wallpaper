@@ -105,6 +105,15 @@ interface UnsplashService {
                 .build()
         }
 
+        /**
+         * Client for downloading image bytes from images.unsplash.com. No API key and no quota
+         * tracking: image CDN requests do not count against the 50/hour API limit.
+         */
+        fun buildImageClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+
         fun create(
             baseUrl: String = BASE_URL,
             accessKey: String = BuildConfig.UNSPLASH_ACCESS_KEY

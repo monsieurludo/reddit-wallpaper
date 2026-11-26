@@ -62,10 +62,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
-import com.example.data.api.RedditPost
-import com.example.data.api.mediumImageUrl
+import com.example.data.api.QuotaState
+import com.example.data.api.UnsplashPhoto
+import com.example.data.api.UnsplashTopicDto
+import com.example.data.api.attributionUrl
+import com.example.data.db.FavoriteCategory
 import com.example.data.db.FavoriteImage
-import com.example.data.db.FavoriteSubreddit
+import com.example.data.repository.CategoryRef
+import com.example.data.repository.MediaType
+import com.example.data.repository.toPhoto
+import com.example.data.repository.toRef
+import kotlinx.coroutines.delay
 import com.example.data.db.Settings
 import com.example.utils.scaleAndCenterCropBitmap
 import kotlinx.coroutines.flow.collectLatest
@@ -77,30 +84,31 @@ import java.util.*
 fun WallpaperApp(viewModel: WallpaperViewModel) {
     val context = LocalContext.current
     var currentTab by remember { mutableStateOf(0) }
-    
+
     // Core state observation
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
-    val trendingSubreddits by viewModel.trendingSubreddits.collectAsStateWithLifecycle()
-    val favoriteSubreddits by viewModel.favoriteSubreddits.collectAsStateWithLifecycle()
+    val exploreCategory by viewModel.exploreCategory.collectAsStateWithLifecycle()
+    val topics by viewModel.topics.collectAsStateWithLifecycle()
+    val quota by viewModel.quota.collectAsStateWithLifecycle()
+    val favoriteCategories by viewModel.favoriteCategories.collectAsStateWithLifecycle()
     val favoriteImages by viewModel.favoriteImages.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val isRotating by viewModel.isRotating.collectAsStateWithLifecycle()
     val uiMessage by viewModel.uiMessage.collectAsStateWithLifecycle()
-    val rotationCountdown by viewModel.rotationCountdown.collectAsStateWithLifecycle()
 
     // Active states and overlays
-    val activeDetailSubreddit by viewModel.detailSubreddit.collectAsStateWithLifecycle()
-    var activeFullViewPosts by remember { mutableStateOf<List<RedditPost>>(emptyList()) }
-    var fullViewPostIndex by remember { mutableStateOf<Int?>(null) }
+    val activeDetailCategory by viewModel.detailCategory.collectAsStateWithLifecycle()
+    var activeFullViewPhotos by remember { mutableStateOf<List<UnsplashPhoto>>(emptyList()) }
+    var fullViewPhotoIndex by remember { mutableStateOf<Int?>(null) }
 
-    if (fullViewPostIndex != null) {
+    if (fullViewPhotoIndex != null) {
         BackHandler {
-            fullViewPostIndex = null
+            fullViewPhotoIndex = null
         }
-    } else if (activeDetailSubreddit != null) {
+    } else if (activeDetailCategory != null) {
         BackHandler {
-            viewModel.exitSubredditDetail()
+            viewModel.exitCategoryDetail()
         }
     }
 
@@ -124,7 +132,7 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                             modifier = Modifier.padding(end = 8.dp)
                         )
                         Text(
-                            text = "Reddit Wallpapers",
+                            text = "Unsplash Wallpapers",
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.5.sp
                         )
@@ -140,50 +148,25 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                 modifier = Modifier.testTag("bottom_nav_bar"),
                 containerColor = MaterialTheme.colorScheme.surfaceContainer
             ) {
-                NavigationBarItem(
-                    selected = currentTab == 0,
-                    onClick = {
-                        viewModel.exitSubredditDetail()
-                        fullViewPostIndex = null
-                        currentTab = 0
-                    },
-                    icon = { Icon(Icons.Default.Explore, contentDescription = "Explore") },
-                    label = { Text("Explore") },
-                    modifier = Modifier.testTag("nav_explore")
+                val tabs = listOf(
+                    Triple("Explore", Icons.Default.Explore, "nav_explore"),
+                    Triple("Favorites", Icons.Default.Favorite, "nav_favorites"),
+                    Triple("Scheduler", Icons.Default.Schedule, "nav_scheduler"),
+                    Triple("Settings", Icons.Default.Settings, "nav_settings")
                 )
-                NavigationBarItem(
-                    selected = currentTab == 1,
-                    onClick = {
-                        viewModel.exitSubredditDetail()
-                        fullViewPostIndex = null
-                        currentTab = 1
-                    },
-                    icon = { Icon(Icons.Default.Favorite, contentDescription = "Favorites") },
-                    label = { Text("Favorites") },
-                    modifier = Modifier.testTag("nav_favorites")
-                )
-                NavigationBarItem(
-                    selected = currentTab == 2,
-                    onClick = {
-                        viewModel.exitSubredditDetail()
-                        fullViewPostIndex = null
-                        currentTab = 2
-                    },
-                    icon = { Icon(Icons.Default.Schedule, contentDescription = "Scheduler") },
-                    label = { Text("Scheduler") },
-                    modifier = Modifier.testTag("nav_scheduler")
-                )
-                NavigationBarItem(
-                    selected = currentTab == 3,
-                    onClick = {
-                        viewModel.exitSubredditDetail()
-                        fullViewPostIndex = null
-                        currentTab = 3
-                    },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                    label = { Text("Settings") },
-                    modifier = Modifier.testTag("nav_settings")
-                )
+                tabs.forEachIndexed { index, (label, icon, tag) ->
+                    NavigationBarItem(
+                        selected = currentTab == index,
+                        onClick = {
+                            viewModel.exitCategoryDetail()
+                            fullViewPhotoIndex = null
+                            currentTab = index
+                        },
+                        icon = { Icon(icon, contentDescription = label) },
+                        label = { Text(label) },
+                        modifier = Modifier.testTag(tag)
+                    )
+                }
             }
         }
     ) { innerPadding ->
@@ -196,55 +179,35 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                 0 -> ExploreScreen(
                     searchQuery = searchQuery,
                     searchState = searchState,
-                    trendingSubreddits = trendingSubreddits,
-                    favoriteSubreddits = favoriteSubreddits,
+                    category = exploreCategory,
+                    topics = topics,
+                    favoriteCategories = favoriteCategories,
                     favoriteImages = favoriteImages,
+                    quota = quota,
                     onQueryChange = { viewModel.setSearchQuery(it) },
-                    onSearch = { viewModel.searchSubreddit(it) },
-                    onToggleSubreddit = { sub, isFav -> 
-                        viewModel.toggleSubredditFavorite(sub, sub, isFav) 
+                    onSearch = { viewModel.search(it) },
+                    onBrowse = { ref ->
+                        viewModel.setSearchQuery("")
+                        viewModel.browse(ref)
                     },
-                    onToggleImage = { post, isFav -> 
-                        viewModel.toggleImageFavorite(post, isFav) 
-                    },
-                    onImageClick = { post ->
+                    onMediaChange = { viewModel.setExploreMedia(it) },
+                    onToggleCategory = { ref, isFav -> viewModel.toggleCategoryFavorite(ref, isFav) },
+                    onToggleImage = { photo, isFav -> viewModel.toggleImageFavorite(photo, isFav) },
+                    onImageClick = { photo ->
                         val list = (searchState as? UiState.Success)?.data ?: emptyList()
-                        activeFullViewPosts = list
-                        fullViewPostIndex = list.indexOf(post).coerceAtLeast(0)
+                        activeFullViewPhotos = list
+                        fullViewPhotoIndex = list.indexOf(photo).coerceAtLeast(0)
                     },
-                    onSubredditSelect = { subName ->
-                        viewModel.enterSubredditDetail(subName)
-                    }
+                    onOpenDetail = { viewModel.enterCategoryDetail(it) }
                 )
                 1 -> FavoritesScreen(
-                    favoriteSubreddits = favoriteSubreddits,
+                    favoriteCategories = favoriteCategories,
                     favoriteImages = favoriteImages,
-                    onSubredditRemove = { viewModel.toggleSubredditFavorite(it.name, it.displayName, true) },
-                    onSubredditClick = { sub ->
-                        viewModel.setSearchQuery(sub.displayName)
-                        viewModel.searchSubreddit(sub.displayName)
-                        currentTab = 0 // Navigate back to explore
-                    },
-                    onSubredditSelect = { sub ->
-                        viewModel.enterSubredditDetail(sub.displayName)
-                    },
+                    onCategoryRemove = { viewModel.toggleCategoryFavorite(it.toRef(), true) },
+                    onCategorySelect = { viewModel.enterCategoryDetail(it.toRef()) },
                     onImageClick = { favImage ->
-                        val list = favoriteImages.map { fav ->
-                            RedditPost(
-                                id = fav.id,
-                                title = fav.title,
-                                subreddit = fav.subreddit,
-                                url = fav.url,
-                                thumbnail = fav.thumbnailUrl,
-                                is_self = false,
-                                over_18 = false,
-                                permalink = "",
-                                author = "u/saved_contributor",
-                                created_utc = fav.addedAt.toDouble() / 1000
-                            )
-                        }
-                        activeFullViewPosts = list
-                        fullViewPostIndex = favoriteImages.indexOf(favImage).coerceAtLeast(0)
+                        activeFullViewPhotos = favoriteImages.map { it.toPhoto() }
+                        fullViewPhotoIndex = favoriteImages.indexOf(favImage).coerceAtLeast(0)
                     },
                     onImageRemove = { viewModel.toggleFavImageFavorite(it, true) }
                 )
@@ -252,7 +215,7 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                     settings = settings,
                     isRotating = isRotating,
                     favoriteImages = favoriteImages,
-                    onToggleFavoriteUrl = { url, isCurrentlyFav -> 
+                    onToggleFavoriteUrl = { url, isCurrentlyFav ->
                         viewModel.toggleCurrentWallpaperFavorite(url, isCurrentlyFav)
                     },
                     onSettingsChanged = { viewModel.updateSettings(it) },
@@ -261,16 +224,23 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                 )
                 3 -> SettingsScreen(
                     settings = settings,
-                    onSettingsChanged = { viewModel.updateSettings(it) },
+                    quota = quota,
+                    onSettingsChanged = {
+                        if (it.allowLandscape != settings.allowLandscape) {
+                            // Quality rules changed: cached pages were filtered with the old rule.
+                            viewModel.onQualityRuleChanged()
+                        }
+                        viewModel.updateSettings(it)
+                    },
                     onExportBackup = { viewModel.exportBackup(it) },
                     onImportBackup = { json, onSuccess, onError -> viewModel.importBackup(json, onSuccess, onError) }
                 )
             }
 
-            // Subreddit Detail Screen shown as an overlay on top of the tab, but inside the Scaffold
-            activeDetailSubreddit?.let { subName ->
-                val detailSort by viewModel.detailSort.collectAsStateWithLifecycle()
-                val detailPosts by viewModel.detailPosts.collectAsStateWithLifecycle()
+            // Category Detail Screen shown as an overlay on top of the tab, but inside the Scaffold
+            activeDetailCategory?.let { ref ->
+                val detailOrder by viewModel.detailOrder.collectAsStateWithLifecycle()
+                val detailPhotos by viewModel.detailPhotos.collectAsStateWithLifecycle()
                 val detailLoading by viewModel.detailLoading.collectAsStateWithLifecycle()
                 val detailError by viewModel.detailError.collectAsStateWithLifecycle()
                 val detailCooldown by viewModel.detailCooldown.collectAsStateWithLifecycle()
@@ -280,101 +250,41 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background)
                 ) {
-                    SubredditDetailScreen(
-                        subredditName = subName,
-                        sortOrder = detailSort,
-                        posts = detailPosts,
+                    CategoryDetailScreen(
+                        category = ref,
+                        order = detailOrder,
+                        photos = detailPhotos,
                         isLoading = detailLoading,
                         error = detailError,
                         cooldownSeconds = detailCooldown,
                         favoriteImages = favoriteImages,
-                        onSortChange = { viewModel.setDetailSort(it) },
+                        onOrderChange = { viewModel.setDetailOrder(it) },
+                        onMediaChange = { viewModel.setDetailMedia(it) },
                         onRefresh = { viewModel.refreshDetail() },
-                        onLoadMore = { viewModel.loadMoreDetailPosts() },
-                        onBackClick = { viewModel.exitSubredditDetail() },
-                        onImageClick = { post ->
-                            activeFullViewPosts = detailPosts
-                            fullViewPostIndex = detailPosts.indexOf(post).coerceAtLeast(0)
+                        onLoadMore = { viewModel.loadMoreDetailPhotos() },
+                        onBackClick = { viewModel.exitCategoryDetail() },
+                        onImageClick = { photo ->
+                            activeFullViewPhotos = detailPhotos
+                            fullViewPhotoIndex = detailPhotos.indexOf(photo).coerceAtLeast(0)
                         },
-                        onToggleFavorite = { post, isFav ->
-                            viewModel.toggleImageFavorite(post, isFav)
+                        onToggleFavorite = { photo, isFav ->
+                            viewModel.toggleImageFavorite(photo, isFav)
                         }
                     )
                 }
             }
 
             // Full Screen Horizontal Pager Overlay (the bottom menu bar remains visible since we are inside padding)
-            fullViewPostIndex?.let { index ->
+            fullViewPhotoIndex?.let { index ->
                 FullViewPagerScreen(
-                    posts = activeFullViewPosts,
+                    photos = activeFullViewPhotos,
                     initialIndex = index,
                     favoriteImages = favoriteImages,
-                    onDismiss = { fullViewPostIndex = null },
-                    onToggleFavorite = { post, isFav ->
-                        viewModel.toggleImageFavorite(post, isFav)
+                    onDismiss = { fullViewPhotoIndex = null },
+                    onToggleFavorite = { photo, isFav ->
+                        viewModel.toggleImageFavorite(photo, isFav)
                     },
-                    onWallpaperSet = { url, sub -> viewModel.setCurrentWallpaper(url, sub) }
-                )
-            }
-
-            // Persistent, swipe-to-dismiss rate-limit countdown banner for MANUAL
-            // rotations. Its text recomposes in place each second (no Toast flicker).
-            if (rotationCountdown > 0) {
-                RateLimitCountdownBanner(
-                    seconds = rotationCountdown,
-                    onDismiss = { viewModel.dismissRotationCountdown() },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(16.dp)
-                )
-            }
-        }
-    }
-}
-
-/**
- * A persistent banner shown while a manual wallpaper rotation waits out Reddit's
- * rate-limit window. Updates in place (no flicker) and can be swiped horizontally
- * to dismiss.
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun RateLimitCountdownBanner(
-    seconds: Int,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val dismissState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            if (value != SwipeToDismissBoxValue.Settled) {
-                onDismiss(); true
-            } else false
-        }
-    )
-    SwipeToDismissBox(
-        state = dismissState,
-        backgroundContent = {},
-        modifier = modifier
-    ) {
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.inverseSurface,
-            tonalElevation = 6.dp,
-            shadowElevation = 6.dp
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.inverseOnSurface
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = "Reddit is busy — retrying in ${seconds}s…",
-                    color = MaterialTheme.colorScheme.inverseOnSurface
+                    onWallpaperSet = { photo -> viewModel.setCurrentWallpaper(photo) }
                 )
             }
         }
@@ -389,32 +299,57 @@ private fun RateLimitCountdownBanner(
 @Composable
 fun ExploreScreen(
     searchQuery: String,
-    searchState: UiState<List<RedditPost>>,
-    trendingSubreddits: List<String>,
-    favoriteSubreddits: List<FavoriteSubreddit>,
+    searchState: UiState<List<UnsplashPhoto>>,
+    category: CategoryRef,
+    topics: List<UnsplashTopicDto>,
+    favoriteCategories: List<FavoriteCategory>,
     favoriteImages: List<FavoriteImage>,
+    quota: QuotaState,
     onQueryChange: (String) -> Unit,
     onSearch: (String) -> Unit,
-    onToggleSubreddit: (String, Boolean) -> Unit,
-    onToggleImage: (RedditPost, Boolean) -> Unit,
-    onImageClick: (RedditPost) -> Unit,
-    onSubredditSelect: (String) -> Unit
+    onBrowse: (CategoryRef) -> Unit,
+    onMediaChange: (MediaType) -> Unit,
+    onToggleCategory: (CategoryRef, Boolean) -> Unit,
+    onToggleImage: (UnsplashPhoto, Boolean) -> Unit,
+    onImageClick: (UnsplashPhoto) -> Unit,
+    onOpenDetail: (CategoryRef) -> Unit
 ) {
-    var searchInitiatedSubreddit by remember { mutableStateOf("wallpaper") }
+    // Debounced search-as-you-type (550 ms), skipped when this keyword is already showing.
+    LaunchedEffect(searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) return@LaunchedEffect
+        delay(550)
+        if (!(category.type == "search" && category.key.equals(q, ignoreCase = true))) onSearch(q)
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp)
     ) {
+        if (quotaIsLow(quota)) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).testTag("quota_banner")
+            ) {
+                Text(
+                    text = quotaLabel(quota),
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
         // Search Input Bar
         OutlinedTextField(
             value = searchQuery,
             onValueChange = onQueryChange,
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("subreddit_search_input"),
-            label = { Text("Search subreddits (e.g., EarthPorn)") },
+                .testTag("category_search_input"),
+            label = { Text("Search wallpapers (e.g., misty forest)") },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = {
                 if (searchQuery.isNotEmpty()) {
@@ -433,29 +368,38 @@ fun ExploreScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Search Button and Quick Action Button
-        Button(
-            onClick = {
-                searchInitiatedSubreddit = searchQuery
-                onSearch(searchQuery)
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .testTag("submit_search_button"),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.padding(end = 8.dp))
-            Text("Search Subreddit", fontWeight = FontWeight.SemiBold)
+        // Photos | Illustrations
+        MediaToggle(selected = category.media, onSelect = onMediaChange)
+
+        // Favorites bar (above Editorial Topics)
+        if (favoriteCategories.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Favorites",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().testTag("favorites_bar")
+            ) {
+                items(favoriteCategories) { fav ->
+                    val ref = fav.toRef()
+                    FilterChip(
+                        selected = ref == category,
+                        onClick = { onBrowse(ref) },
+                        leadingIcon = { Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("${fav.title} · ${if (ref.media == MediaType.ILLUSTRATIONS) "Illus." else "Photos"}") }
+                    )
+                }
+            }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
-        // Quick Suggestion Row
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        // Editorial topics
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Icon(
                 imageVector = Icons.AutoMirrored.Default.TrendingUp,
                 contentDescription = null,
@@ -464,28 +408,22 @@ fun ExploreScreen(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = "Related Subreddits",
+                text = "Editorial Topics",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-
         Spacer(modifier = Modifier.height(8.dp))
-
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            items(trendingSubreddits) { sub ->
-                val isSelected = searchQuery.lowercase() == sub.lowercase()
+            items(topics) { topic ->
+                val ref = CategoryRef("topic", topic.slug, category.media)
                 FilterChip(
-                    selected = isSelected,
-                    onClick = {
-                        onQueryChange(sub)
-                        searchInitiatedSubreddit = sub
-                        onSearch(sub)
-                    },
-                    label = { Text("r/$sub") },
+                    selected = category.isTopic && category.key == topic.slug,
+                    onClick = { onBrowse(ref) },
+                    label = { Text(topic.title) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -494,45 +432,42 @@ fun ExploreScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
-        // Header showing results label & "Add Subreddit to Favorites" action
-        val cleanSubName = searchInitiatedSubreddit.trim().replace("r/", "").replace("/", "")
-        if (cleanSubName.isNotEmpty()) {
-            val isSubFav = favoriteSubreddits.any { it.name == cleanSubName.lowercase() }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .clickable { onSubredditSelect(cleanSubName) }
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+        // Header: current category + favorite star; tap for the paged grid
+        val isCategoryFav = favoriteCategories.any { it.slug == category.slug }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .clickable { onOpenDetail(category) }
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = category.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Newest first. Tap for the full browser!",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            IconButton(
+                onClick = { onToggleCategory(category, isCategoryFav) },
+                modifier = Modifier.testTag("fav_category_toggle")
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "r/$cleanSubName",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Currently viewing hot. Tap for advanced grid!",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                IconButton(
-                    onClick = { onToggleSubreddit(cleanSubName, isSubFav) },
-                    modifier = Modifier.testTag("fav_subreddit_toggle")
-                ) {
-                    Icon(
-                        imageVector = if (isSubFav) Icons.Default.Star else Icons.Default.StarBorder,
-                        contentDescription = "Favorite Subreddit",
-                        tint = if (isSubFav) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Icon(
+                    imageVector = if (isCategoryFav) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = "Favorite topic or search",
+                    tint = if (isCategoryFav) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 
@@ -548,7 +483,7 @@ fun ExploreScreen(
             when (searchState) {
                 is UiState.Idle -> {
                     Text(
-                        text = "Enter a subreddit or select a category above to view wallpapers.",
+                        text = "Select a topic or search above to view wallpapers.",
                         textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -557,9 +492,8 @@ fun ExploreScreen(
                     CircularProgressIndicator()
                 }
                 is UiState.Success -> {
-                    val posts = searchState.data
                     ImageGrid(
-                        posts = posts,
+                        photos = searchState.data,
                         favoriteImages = favoriteImages,
                         onImageClick = onImageClick,
                         onToggleFavorite = onToggleImage
@@ -589,12 +523,31 @@ fun ExploreScreen(
     }
 }
 
+/** Photos | Illustrations switch shared by Explore and the detail browser. */
+@Composable
+fun MediaToggle(selected: MediaType, onSelect: (MediaType) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.testTag("media_toggle")) {
+        FilterChip(
+            selected = selected == MediaType.PHOTOS,
+            onClick = { onSelect(MediaType.PHOTOS) },
+            label = { Text("Photos") },
+            modifier = Modifier.testTag("media_photos")
+        )
+        FilterChip(
+            selected = selected == MediaType.ILLUSTRATIONS,
+            onClick = { onSelect(MediaType.ILLUSTRATIONS) },
+            label = { Text("Illustrations") },
+            modifier = Modifier.testTag("media_illustrations")
+        )
+    }
+}
+
 @Composable
 fun ImageGrid(
-    posts: List<RedditPost>,
+    photos: List<UnsplashPhoto>,
     favoriteImages: List<FavoriteImage>,
-    onImageClick: (RedditPost) -> Unit,
-    onToggleFavorite: (RedditPost, Boolean) -> Unit
+    onImageClick: (UnsplashPhoto) -> Unit,
+    onToggleFavorite: (UnsplashPhoto, Boolean) -> Unit
 ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
@@ -602,21 +555,26 @@ fun ImageGrid(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        items(posts) { post ->
-            val isFav = favoriteImages.any { it.id == post.id }
-            val dateStr = if (post.created_utc != null) {
-                android.text.format.DateFormat.format("MMM dd, yyyy", java.util.Date(post.created_utc.toLong() * 1000)).toString()
-            } else null
+        items(photos) { photo ->
+            val isFav = favoriteImages.any { it.id == photo.id }
             ImageGridItem(
-                title = post.title.orEmpty(),
-                subtitle = dateStr,
-                thumbnailUrl = post.mediumImageUrl,
+                title = photo.title,
+                subtitle = photoSubtitle(photo),
+                thumbnailUrl = photo.previewUrl,
                 isFav = isFav,
-                onCardClick = { onImageClick(post) },
-                onFavToggle = { onToggleFavorite(post, isFav) }
+                onCardClick = { onImageClick(photo) },
+                onFavToggle = { onToggleFavorite(photo, isFav) }
             )
         }
     }
+}
+
+/** "Jane Doe · Nov 01, 2026", dropping whichever part is unknown. */
+fun photoSubtitle(photo: UnsplashPhoto): String? {
+    val date = photo.createdAt?.let {
+        android.text.format.DateFormat.format("MMM dd, yyyy", java.util.Date(it.toLong() * 1000)).toString()
+    }
+    return listOfNotNull(photo.authorName.takeIf { it.isNotBlank() }, date).joinToString(" · ").ifBlank { null }
 }
 
 @Composable
@@ -715,11 +673,10 @@ fun ImageGridItem(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FavoritesScreen(
-    favoriteSubreddits: List<FavoriteSubreddit>,
+    favoriteCategories: List<FavoriteCategory>,
     favoriteImages: List<FavoriteImage>,
-    onSubredditRemove: (FavoriteSubreddit) -> Unit,
-    onSubredditClick: (FavoriteSubreddit) -> Unit,
-    onSubredditSelect: (FavoriteSubreddit) -> Unit,
+    onCategoryRemove: (FavoriteCategory) -> Unit,
+    onCategorySelect: (FavoriteCategory) -> Unit,
     onImageClick: (FavoriteImage) -> Unit,
     onImageRemove: (FavoriteImage) -> Unit
 ) {
@@ -738,7 +695,7 @@ fun FavoritesScreen(
             Tab(
                 selected = innerFavTab == 0,
                 onClick = { innerFavTab = 0 },
-                text = { Text("Favorite Subs (${favoriteSubreddits.size})") }
+                text = { Text("Favorite Topics (${favoriteCategories.size})") }
             )
             Tab(
                 selected = innerFavTab == 1,
@@ -755,21 +712,21 @@ fun FavoritesScreen(
                 .weight(1f)
         ) {
             if (innerFavTab == 0) {
-                if (favoriteSubreddits.isEmpty()) {
+                if (favoriteCategories.isEmpty()) {
                     EmptyFavoritesNotice(
-                        title = "No Favorite Subreddits",
-                        desc = "Add subreddits to your list using the Star button during search so database rotation can query them automatically."
+                        title = "No Favorite Topics",
+                        desc = "Star a topic or search on the Explore screen so automatic rotation can pull wallpapers from it."
                     )
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(favoriteSubreddits) { sub ->
+                        items(favoriteCategories) { fav ->
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onSubredditSelect(sub) },
+                                    .clickable { onCategorySelect(fav) },
                                 shape = RoundedCornerShape(12.dp)
                             ) {
                                 Row(
@@ -788,7 +745,7 @@ fun FavoritesScreen(
                                         )
                                         Column {
                                             Text(
-                                                text = "r/${sub.displayName}",
+                                                text = "${fav.title} · ${if (fav.mediaType == "illustrations") "Illustrations" else "Photos"}",
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 16.sp
                                             )
@@ -800,7 +757,7 @@ fun FavoritesScreen(
                                             )
                                         }
                                     }
-                                    IconButton(onClick = { onSubredditRemove(sub) }) {
+                                    IconButton(onClick = { onCategoryRemove(fav) }) {
                                         Icon(
                                             imageVector = Icons.Default.Delete,
                                             contentDescription = "Delete",
@@ -873,7 +830,7 @@ fun FavoritesScreen(
                                     }
 
                                     Text(
-                                        text = "r/${fav.subreddit}",
+                                        text = fav.subreddit,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.White,
                                         fontWeight = FontWeight.SemiBold,
@@ -1455,7 +1412,7 @@ fun SchedulerScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             val sources = listOf(
-                Triple("Subs Only", 0, Icons.Default.Explore),
+                Triple("Topics Only", 0, Icons.Default.Explore),
                 Triple("Saved Pics", 1, Icons.Default.Favorite),
                 Triple("Mix Both", 2, Icons.Default.AllInclusive)
             )
@@ -1924,7 +1881,7 @@ fun WallpaperPreviewDialog(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "r/$subreddit",
+                            text = subreddit,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold
@@ -1942,6 +1899,7 @@ fun WallpaperPreviewDialog(
                                         try {
                                             val loader = ImageRequest.Builder(context)
                                                 .data(url)
+                                                .size(4096, 4096)
                                                 .allowHardware(false) // Decode on CPU to write to wallpaper
                                                 .build()
                                             
@@ -2035,25 +1993,26 @@ fun WallpaperPreviewDialog(
 }
 
 // ========================
-// 5. Subreddit Detail Overlay Screen
+// 5. Category Detail Overlay Screen
 // ========================
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SubredditDetailScreen(
-    subredditName: String,
-    sortOrder: String,
-    posts: List<RedditPost>,
+fun CategoryDetailScreen(
+    category: CategoryRef,
+    order: String,
+    photos: List<UnsplashPhoto>,
     isLoading: Boolean,
     error: String?,
     cooldownSeconds: Int = 0,
     favoriteImages: List<FavoriteImage>,
-    onSortChange: (String) -> Unit,
+    onOrderChange: (String) -> Unit,
+    onMediaChange: (MediaType) -> Unit,
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
     onBackClick: () -> Unit,
-    onImageClick: (RedditPost) -> Unit,
-    onToggleFavorite: (RedditPost, Boolean) -> Unit
+    onImageClick: (UnsplashPhoto) -> Unit,
+    onToggleFavorite: (UnsplashPhoto, Boolean) -> Unit
 ) {
     val listState = rememberLazyGridState()
     
@@ -2098,7 +2057,7 @@ fun SubredditDetailScreen(
             Spacer(modifier = Modifier.width(8.dp))
             Column {
                 Text(
-                    text = "r/$subredditName",
+                    text = category.label,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -2111,30 +2070,27 @@ fun SubredditDetailScreen(
             }
         }
 
-        // Sorting
+        // Photos | Illustrations, then ordering
+        MediaToggle(selected = category.media, onSelect = onMediaChange)
+        Spacer(modifier = Modifier.height(4.dp))
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 4.dp)
         ) {
-            // Only two reliable sorts over Reddit RSS:
-            //  - Newest: real <published> timestamps
-            //  - Hottest: Reddit's own /hot ranking, preserved in native feed order
-            // (Oldest and "Most Viewed" were dropped: RSS has no score, so they
-            //  couldn't sort meaningfully.)
             val sortOptions = listOf(
-                Triple("Newest", "newest", Icons.Default.NewReleases),
-                Triple("Hottest", "hot", Icons.Default.Whatshot)
+                Triple("Newest", "latest", Icons.Default.NewReleases),
+                Triple("Popular", "popular", Icons.Default.Whatshot)
             )
 
             items(sortOptions.size) { index ->
                 val (label, value, icon) = sortOptions[index]
-                val selected = sortOrder == value
+                val selected = order == value
                 FilterChip(
                     selected = selected,
-                    onClick = { onSortChange(value) },
-                    label = { 
+                    onClick = { onOrderChange(value) },
+                    label = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = icon,
@@ -2164,9 +2120,9 @@ fun SubredditDetailScreen(
                 .weight(1f),
             contentAlignment = Alignment.Center
         ) {
-            if (posts.isEmpty() && isLoading) {
+            if (photos.isEmpty() && isLoading) {
                 CircularProgressIndicator()
-            } else if (posts.isEmpty() && !isLoading) {
+            } else if (photos.isEmpty() && !isLoading) {
                 if (error != null) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         if (cooldownSeconds > 0) {
@@ -2174,7 +2130,7 @@ fun SubredditDetailScreen(
                             CircularProgressIndicator()
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
-                                "Reddit is busy (rate limit).\nRetrying in ${cooldownSeconds}s…",
+                                "Unsplash hourly limit reached.\nRetrying in ${(cooldownSeconds + 59) / 60} min…",
                                 textAlign = TextAlign.Center,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -2203,7 +2159,7 @@ fun SubredditDetailScreen(
                 }
             } else {
                 PullToRefreshBox(
-                    isRefreshing = isLoading && posts.isNotEmpty(),
+                    isRefreshing = isLoading && photos.isNotEmpty(),
                     onRefresh = onRefresh,
                     modifier = Modifier.fillMaxSize()
                 ) {
@@ -2214,18 +2170,15 @@ fun SubredditDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(posts) { post ->
-                            val isFav = favoriteImages.any { it.id == post.id }
-                            val dateStr = if (post.created_utc != null) {
-                                android.text.format.DateFormat.format("MMM dd, yyyy", java.util.Date(post.created_utc.toLong() * 1000)).toString()
-                            } else null
+                        items(photos) { photo ->
+                            val isFav = favoriteImages.any { it.id == photo.id }
                             ImageGridItem(
-                                title = post.title.orEmpty(),
-                                subtitle = dateStr,
-                                thumbnailUrl = post.mediumImageUrl,
+                                title = photo.title,
+                                subtitle = photoSubtitle(photo),
+                                thumbnailUrl = photo.previewUrl,
                                 isFav = isFav,
-                                onCardClick = { onImageClick(post) },
-                                onFavToggle = { onToggleFavorite(post, isFav) }
+                                onCardClick = { onImageClick(photo) },
+                                onFavToggle = { onToggleFavorite(photo, isFav) }
                             )
                         }
 
@@ -2255,12 +2208,12 @@ fun SubredditDetailScreen(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FullViewPagerScreen(
-    posts: List<RedditPost>,
+    photos: List<UnsplashPhoto>,
     initialIndex: Int,
     favoriteImages: List<FavoriteImage>,
     onDismiss: () -> Unit,
-    onToggleFavorite: (RedditPost, Boolean) -> Unit,
-    onWallpaperSet: (String, String) -> Unit = { _, _ -> }
+    onToggleFavorite: (UnsplashPhoto, Boolean) -> Unit,
+    onWallpaperSet: (UnsplashPhoto) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2268,8 +2221,8 @@ fun FullViewPagerScreen(
     var showApplyDialog by remember { mutableStateOf(false) }
 
     val pagerState = rememberPagerState(
-        initialPage = initialIndex.coerceIn(0, posts.size - 1),
-        pageCount = { posts.size }
+        initialPage = initialIndex.coerceIn(0, (photos.size - 1).coerceAtLeast(0)),
+        pageCount = { photos.size }
     )
 
     Box(
@@ -2281,12 +2234,12 @@ fun FullViewPagerScreen(
             state = pagerState,
             modifier = Modifier.fillMaxSize()
         ) { page ->
-            val post = posts.getOrNull(page)
+            val post = photos.getOrNull(page)
             if (post != null) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(post.url.orEmpty())
+                            .data(post.fullUrl)
                             .crossfade(true)
                             .build(),
                         contentDescription = post.title,
@@ -2294,9 +2247,9 @@ fun FullViewPagerScreen(
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    val title = post.title.orEmpty()
-                    val subreddit = post.subreddit.orEmpty()
-                    val authorName = post.author?.ifBlank { "unknown_redditor" } ?: "unknown_redditor"
+                    val title = post.title
+                    val subreddit = post.category
+                    val authorName = post.authorName
                     val isFav = favoriteImages.any { it.id == post.id }
 
                     Row(
@@ -2353,7 +2306,7 @@ fun FullViewPagerScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "r/$subreddit",
+                                    text = subreddit,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.SemiBold
@@ -2366,11 +2319,7 @@ fun FullViewPagerScreen(
                                         .background(Color.White.copy(alpha = 0.15f))
                                         .clickable {
                                             try {
-                                                val profileUrl = if (authorName.startsWith("u/", ignoreCase = true)) {
-                                                    "https://www.reddit.com/user/${authorName.substring(2)}"
-                                                } else {
-                                                    "https://www.reddit.com/user/$authorName"
-                                                }
+                                                val profileUrl = attributionUrl(post.authorUrl.ifBlank { "https://unsplash.com" })
                                                 val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(profileUrl))
                                                 context.startActivity(browserIntent)
                                             } catch (e: Exception) {
@@ -2388,7 +2337,7 @@ fun FullViewPagerScreen(
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = if (authorName.startsWith("u/", ignoreCase = true)) authorName else "u/$authorName",
+                                        text = if (authorName.isBlank()) "Unsplash" else "Photo by $authorName on Unsplash",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.White,
                                         fontWeight = FontWeight.Medium
@@ -2452,7 +2401,8 @@ fun FullViewPagerScreen(
                                                         isOperating = true
                                                         try {
                                                             val loader = ImageRequest.Builder(context)
-                                                                .data(post.url.orEmpty())
+                                                                .data(post.fullUrl)
+                                                                .size(4096, 4096) // Unsplash originals can be 6000+ px; avoid OOM
                                                                 .allowHardware(false)
                                                                 .build()
                                                             val result = coil.ImageLoader(context).execute(loader)
@@ -2470,7 +2420,7 @@ fun FullViewPagerScreen(
                                                                 if (croppedBitmap != bitmap) {
                                                                     croppedBitmap.recycle()
                                                                 }
-                                                                onWallpaperSet(post.url.orEmpty(), post.subreddit.orEmpty())
+                                                                onWallpaperSet(post)
                                                                 Toast.makeText(context, "$targetLabel wallpaper set successfully!", Toast.LENGTH_SHORT).show()
                                                             } else {
                                                                 Toast.makeText(context, "Could not load image resource.", Toast.LENGTH_SHORT).show()
@@ -2522,6 +2472,7 @@ fun FullViewPagerScreen(
 @Composable
 fun SettingsScreen(
     settings: Settings,
+    quota: QuotaState,
     onSettingsChanged: (Settings) -> Unit,
     onExportBackup: (onResult: (String?) -> Unit) -> Unit,
     onImportBackup: (jsonString: String, onSuccess: () -> Unit, onError: (String) -> Unit) -> Unit
@@ -2597,6 +2548,43 @@ fun SettingsScreen(
             .padding(16.dp)
             .verticalScroll(rememberScrollState())
     ) {
+        // Unsplash quota + quality rules
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Unsplash API", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    text = quotaLabel(quota),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (quotaIsLow(quota)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("quota_label")
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Allow landscape photos", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Include high-resolution landscape images, centered and cropped to portrait. Off = portrait only.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.allowLandscape,
+                        onCheckedChange = { onSettingsChanged(settings.copy(allowLandscape = it)) },
+                        modifier = Modifier.testTag("allow_landscape_switch")
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
         // Application Theme Preference
         Text(
             text = "Application Visual Theme",
@@ -2658,7 +2646,7 @@ fun SettingsScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = "Export your favorites, custom subreddits, and scheduler settings. Save directly to Google Drive or local storage so you never lose them across app updates.",
+            text = "Export your favorite topics, saved pictures with attribution, and scheduler settings. Save directly to Google Drive or local storage so you never lose them across app updates.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -2677,7 +2665,7 @@ fun SettingsScreen(
                 Button(
                     onClick = {
                         val timeString = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.getDefault()).format(java.util.Date())
-                        createDocumentLauncher.launch("RedditWallpaper_Backup_$timeString.json")
+                        createDocumentLauncher.launch("UnsplashWallpaper_Backup_$timeString.json")
                     },
                     modifier = Modifier.fillMaxWidth().testTag("backup_export_button"),
                     colors = ButtonDefaults.buttonColors(

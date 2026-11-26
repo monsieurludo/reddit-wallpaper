@@ -16,7 +16,6 @@ import androidx.work.WorkManager
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 import com.example.R
-import com.example.data.api.RedditService
 import com.example.data.db.AppDatabase
 import com.example.data.db.Settings
 import com.example.data.repository.WallpaperRepository
@@ -33,19 +32,18 @@ class WallpaperWorker(
         
         return try {
             val database = AppDatabase.getDatabase(applicationContext)
-            val redditService = RedditService.create()
             val repository = WallpaperRepository(
-                redditService,
-                database.subredditDao(),
+                com.example.data.repository.UnsplashFeed.shared,
+                database.categoryDao(),
                 database.imageDao(),
                 database.settingsDao()
             )
 
             val success = repository.rotateWallpaper(applicationContext)
-            // If it failed specifically because Reddit is throttling us, say so honestly
+            // If it failed specifically because Unsplash's hourly limit is used up, say so honestly
             // (the widget & toast then explain the wait instead of blaming connection).
             val rateLimited = !success &&
-                com.example.data.repository.RedditRateLimiter.secondsRemaining() > 0
+                com.example.data.repository.UnsplashRateLimiter.secondsRemaining() > 0
             
             // Schedule the next run safely in a separate coroutine after a short delay
             // to ensure this worker has completely finished and is no longer in the RUNNING state.
@@ -68,7 +66,7 @@ class WallpaperWorker(
                         R.id.widget_status_text,
                         when {
                             success -> "Success!"
-                            rateLimited -> "Reddit busy"
+                            rateLimited -> "Limit reached"
                             else -> "Failed!"
                         }
                     )
@@ -92,7 +90,7 @@ class WallpaperWorker(
             handler.post {
                 val msg = when {
                     success -> "Wallpaper updated successfully!"
-                    rateLimited -> "Reddit is busy (rate limit). Try again in a minute."
+                    rateLimited -> "Unsplash hourly limit reached. Try again later."
                     else -> "Could not update wallpaper. Verify connection."
                 }
                 android.widget.Toast.makeText(applicationContext, msg, android.widget.Toast.LENGTH_LONG).show()
@@ -129,11 +127,16 @@ class WallpaperWorker(
     }
 
     companion object {
+        const val WORK_NAME = "WallpaperRotation"
+        /** Pre-Unsplash name; cancelled on every (re)schedule so upgrades never double-schedule. */
+        const val LEGACY_WORK_NAME = "RedditWallpaperRotation"
+
         fun scheduleWallpaperWorker(context: Context, settings: Settings, resetSchedule: Boolean = false) {
             val workManager = WorkManager.getInstance(context)
 
             if (!settings.isRotationEnabled) {
-                workManager.cancelUniqueWork("RedditWallpaperRotation")
+                workManager.cancelUniqueWork(WORK_NAME)
+                workManager.cancelUniqueWork(LEGACY_WORK_NAME)
                 Log.d("WallpaperScheduler", "Scheduled periodic task cancelled.")
                 com.example.utils.SchedulerLogger.log(context, "Automatic rotation disabled. Scheduled task cancelled.")
                 return
@@ -201,8 +204,10 @@ class WallpaperWorker(
 
             val policy = if (resetSchedule) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
 
+            // Upgrade path: drop any schedule still registered under the pre-Unsplash name.
+            workManager.cancelUniqueWork(LEGACY_WORK_NAME)
             workManager.enqueueUniqueWork(
-                "RedditWallpaperRotation",
+                WORK_NAME,
                 policy,
                 oneTimeWorkRequest
             )

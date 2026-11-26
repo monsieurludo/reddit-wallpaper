@@ -8,13 +8,6 @@ import kotlinx.coroutines.flow.Flow
 
 // --- Entities ---
 
-@Entity(tableName = "favorite_subreddits")
-data class FavoriteSubreddit(
-    @PrimaryKey val name: String, // subreddit name in lowercase
-    val displayName: String,       // original subreddit name
-    val addedAt: Long = System.currentTimeMillis()
-)
-
 /**
  * A saved Unsplash source: an editorial topic or a search keyword.
  * [slug] is "$type:$mediaType:$key" so the same keyword can be saved for photos and illustrations.
@@ -30,9 +23,9 @@ data class FavoriteCategory(
 
 @Entity(tableName = "favorite_images")
 data class FavoriteImage(
-    @PrimaryKey val id: String, // Reddit post ID
+    @PrimaryKey val id: String, // Unsplash photo ID
     val title: String,
-    val subreddit: String,
+    val subreddit: String, // legacy column name: now holds the category label (e.g. "Nature")
     val url: String,
     val thumbnailUrl: String,
     val addedAt: Long = System.currentTimeMillis(),
@@ -51,9 +44,9 @@ data class Settings(
     val wallpaperTarget: Int = 3, // 1 = Home screen, 2 = Lock screen, 3 = Both
     val lastUpdateTime: Long = 0,
     val currentWallpaperUrl: String = "",
-    val currentWallpaperSubreddit: String = "",
+    val currentWallpaperSubreddit: String = "", // legacy column name: holds the category label
     val themePreference: Int = 0, // 0 = Follow System, 1 = Always Light, 2 = Always Dark
-    val wallpaperSource: Int = 0, // 0 = Favorite subreddits, 1 = Saved pictures (favorite images), 2 = Both
+    val wallpaperSource: Int = 0, // 0 = Favorite topics/searches, 1 = Saved pictures (favorite images), 2 = Both
     val historyUrls: String = "", // Comma-separated history of max 10 URLs
     val blockedUrls: String = "", // Comma-separated list of blocked URLs
     val preferredScheduleHour: Int = -1, // Preferred hour of day (0-23) for rotation, -1 for disabled
@@ -62,24 +55,6 @@ data class Settings(
 )
 
 // --- DAOs ---
-
-@Dao
-interface SubredditDao {
-    @Query("SELECT * FROM favorite_subreddits ORDER BY addedAt DESC")
-    fun getFavoriteSubreddits(): Flow<List<FavoriteSubreddit>>
-
-    @Query("SELECT * FROM favorite_subreddits")
-    suspend fun getFavoriteSubredditsList(): List<FavoriteSubreddit>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertSubreddit(subreddit: FavoriteSubreddit)
-
-    @Delete
-    suspend fun deleteSubreddit(subreddit: FavoriteSubreddit)
-
-    @Query("SELECT EXISTS(SELECT 1 FROM favorite_subreddits WHERE name = :name)")
-    fun isSubredditFavorite(name: String): Flow<Boolean>
-}
 
 @Dao
 interface CategoryDao {
@@ -132,12 +107,11 @@ interface SettingsDao {
 // --- Room Database ---
 
 @Database(
-    entities = [FavoriteSubreddit::class, FavoriteCategory::class, FavoriteImage::class, Settings::class],
+    entities = [FavoriteCategory::class, FavoriteImage::class, Settings::class],
     version = 7,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
-    abstract fun subredditDao(): SubredditDao
     abstract fun categoryDao(): CategoryDao
     abstract fun imageDao(): ImageDao
     abstract fun settingsDao(): SettingsDao
@@ -161,8 +135,9 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         /**
-         * v6 → v7 (Reddit → Unsplash): additive only. Adds the categories table, author
-         * fields on saved pictures and the landscape setting; every existing row survives.
+         * v6 → v7 (Reddit → Unsplash): adds the categories table, author fields on saved
+         * pictures and the landscape setting, and drops the Reddit-only subreddit favorites
+         * (subreddit names mean nothing on Unsplash). Settings and saved pictures all survive.
          */
         val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -174,6 +149,7 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE favorite_images ADD COLUMN authorUrl TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE favorite_images ADD COLUMN downloadLocationUrl TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE settings ADD COLUMN allowLandscape INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("DROP TABLE IF EXISTS favorite_subreddits")
             }
         }
 

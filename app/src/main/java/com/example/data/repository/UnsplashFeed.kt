@@ -30,7 +30,22 @@ data class CategoryRef(val type: String, val key: String, val media: MediaType) 
     /** Stable id used as the favorites primary key. */
     val slug: String get() = "$type:${media.apiName}:${key.lowercase().trim()}"
     val isTopic: Boolean get() = type == "topic"
+
+    /** Human-readable name for headers and the "Source:" line. */
+    val label: String
+        get() = if (isTopic) key.replace('-', ' ').split(' ').joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+        else "\"${key.trim()}\""
 }
+
+fun com.example.data.db.FavoriteCategory.toRef(): CategoryRef {
+    // slug = "$type:$media:$key" and the key itself may contain ':', so only split twice.
+    val parts = slug.split(':', limit = 3)
+    val key = parts.getOrNull(2) ?: slug
+    return CategoryRef(type, key, MediaType.fromApiName(mediaType))
+}
+
+fun CategoryRef.toFavorite(title: String = label) =
+    com.example.data.db.FavoriteCategory(slug = slug, title = title, type = type, mediaType = media.apiName)
 
 val CURATED_TOPICS = listOf(
     UnsplashTopicDto("topic_wallpapers", "wallpapers", "Wallpapers"),
@@ -53,10 +68,15 @@ class UnsplashFeed(
     private val clock: () -> Long = System::currentTimeMillis,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 ) {
-    private companion object {
-        const val CACHE_TTL_MS = 20 * 60 * 1000L
-        const val PER_PAGE = 30
-        const val TAG = "UnsplashFeed"
+    companion object {
+        /** One feed per process so browsing, rotation and the worker share a cache and the quota. */
+        val shared: UnsplashFeed by lazy {
+            UnsplashFeed(UnsplashService.create(), com.example.BuildConfig.UNSPLASH_ACCESS_KEY)
+        }
+
+        private const val CACHE_TTL_MS = 20 * 60 * 1000L
+        private const val PER_PAGE = 30
+        private const val TAG = "UnsplashFeed"
     }
 
     private val pageCache = ConcurrentHashMap<String, Pair<Long, UnsplashPage>>()

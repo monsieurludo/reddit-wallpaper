@@ -2,6 +2,29 @@ package com.example.data.api
 
 import com.squareup.moshi.JsonClass
 
+/**
+ * Parses an ISO-8601 date string (as returned by Unsplash `created_at`) into a UTC epoch-seconds value.
+ *
+ * Returns null when the input is blank or unparseable. Callers MUST treat null as
+ * "unknown timestamp" and never substitute a fabricated value — a real timestamp is
+ * the only thing that makes "sort by newest" trustworthy.
+ */
+fun parseIso8601ToUtc(dateStr: String?): Double? {
+    if (dateStr.isNullOrBlank()) return null
+    return try {
+        // Instant.parse handles standard "Z" or offsets
+        val instant = java.time.Instant.parse(dateStr)
+        instant.epochSecond.toDouble()
+    } catch (e: Exception) {
+        try {
+            val offsetDateTime = java.time.OffsetDateTime.parse(dateStr)
+            offsetDateTime.toInstant().epochSecond.toDouble()
+        } catch (e2: Exception) {
+            null
+        }
+    }
+}
+
 const val PIXEL_MIN_WIDTH = 1080
 const val PIXEL_MIN_HEIGHT = 2424
 

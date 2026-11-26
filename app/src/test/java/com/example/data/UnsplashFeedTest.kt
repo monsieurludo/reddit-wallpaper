@@ -12,6 +12,7 @@ import com.example.data.repository.UnsplashFeed
 import com.example.data.repository.UnsplashKeyMissingException
 import com.example.data.repository.UnsplashRateLimitedException
 import com.example.data.repository.UnsplashRateLimiter
+import com.example.data.repository.toRef
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CoroutineScope
@@ -242,5 +243,20 @@ class UnsplashFeedTest {
         f.trackDownload(photo)
         f.trackDownload(photo.copy(downloadLocationUrl = ""))
         assertEquals(listOf("dl-a", "dl-a"), service.downloads)
+    }
+
+    @Test fun `category slug and label are stable`() {
+        val topic = CategoryRef("topic", "architecture-interior", MediaType.ILLUSTRATIONS)
+        assertEquals("topic:illustrations:architecture-interior", topic.slug)
+        assertEquals("Architecture Interior", topic.label)
+        val search = CategoryRef("search", " Red Fox ", MediaType.PHOTOS)
+        assertEquals("search:photos:red fox", search.slug)
+        assertEquals("\"Red Fox\"", search.label)
+    }
+
+    @Test fun `favorite category round trips to a ref even when the key contains colons`() {
+        val ref = CategoryRef("search", "a:b c", MediaType.ILLUSTRATIONS)
+        val fav = com.example.data.db.FavoriteCategory(ref.slug, "x", ref.type, ref.media.apiName)
+        assertEquals(CategoryRef("search", "a:b c", MediaType.ILLUSTRATIONS), fav.toRef())
     }
 }

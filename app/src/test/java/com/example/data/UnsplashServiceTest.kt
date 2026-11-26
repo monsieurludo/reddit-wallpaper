@@ -90,6 +90,16 @@ class UnsplashServiceTest {
         assertEquals(0, UnsplashRateLimiter.secondsRemaining())
     }
 
+    @Test fun `image client sends no api key and never trips the api quota`() {
+        server.enqueue(MockResponse().setResponseCode(403))
+        val client = UnsplashService.buildImageClient()
+        val req = okhttp3.Request.Builder().url(server.url("/photo.jpg")).build()
+        client.newCall(req).execute().use { assertEquals(403, it.code) }
+        assertNull(server.takeRequest().getHeader("Authorization"))
+        assertEquals(0, UnsplashRateLimiter.secondsRemaining())
+        assertNull(UnsplashRateLimiter.quota.value.remaining)
+    }
+
     @Test fun `blank key is not configured`() {
         assertFalse(UnsplashService.isConfigured(""))
         assertFalse(UnsplashService.isConfigured("   "))

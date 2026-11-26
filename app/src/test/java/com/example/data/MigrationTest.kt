@@ -77,6 +77,12 @@ class MigrationTest {
             assertEquals("", img.downloadLocationUrl)
 
             assertTrue(db.categoryDao().getFavoriteCategoriesList().isEmpty())
+
+            val cursor = db.openHelper.writableDatabase.query(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='favorite_subreddits'"
+            )
+            assertEquals("legacy subreddit table is dropped", 0, cursor.count)
+            cursor.close()
         } finally {
             db.close()
             context.deleteDatabase(name)
