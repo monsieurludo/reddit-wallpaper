@@ -13,7 +13,8 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.redditwallpapers.qvkpzx"
+    // Own package id so this installs next to the old Reddit app instead of replacing it.
+    applicationId = "com.aistudio.unsplashwallpapers"
     minSdk = 24
     targetSdk = 36
     versionCode = 1

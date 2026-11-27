@@ -80,6 +80,24 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
     /** Hourly request quota (N/50) as reported by Unsplash, for the indicator in the UI. */
     val quota: StateFlow<QuotaState> = UnsplashRateLimiter.quota
 
+    private val _quotaChecking = MutableStateFlow(false)
+    val quotaChecking: StateFlow<Boolean> = _quotaChecking.asStateFlow()
+
+    /** Settings "Check now": one request to read the current limit. Never runs on its own. */
+    fun checkQuota() {
+        if (_quotaChecking.value) return
+        _quotaChecking.value = true
+        viewModelScope.launch {
+            try {
+                feed.probeQuota()
+            } catch (e: Exception) {
+                _uiMessage.value = unsplashErrorMessage(e, "Could not check the limit. Check your connection.")
+            } finally {
+                _quotaChecking.value = false
+            }
+        }
+    }
+
     // Category Detail Screen States
     val detailCategory: StateFlow<CategoryRef?> = detail.category
     val detailOrder: StateFlow<String> = detail.order

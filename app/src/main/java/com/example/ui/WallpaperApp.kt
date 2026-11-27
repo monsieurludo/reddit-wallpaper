@@ -92,6 +92,7 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
     val exploreCategory by viewModel.exploreCategory.collectAsStateWithLifecycle()
     val topics by viewModel.topics.collectAsStateWithLifecycle()
     val quota by viewModel.quota.collectAsStateWithLifecycle()
+    val quotaChecking by viewModel.quotaChecking.collectAsStateWithLifecycle()
     val favoriteCategories by viewModel.favoriteCategories.collectAsStateWithLifecycle()
     val favoriteImages by viewModel.favoriteImages.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -226,6 +227,8 @@ fun WallpaperApp(viewModel: WallpaperViewModel) {
                 3 -> SettingsScreen(
                     settings = settings,
                     quota = quota,
+                    quotaChecking = quotaChecking,
+                    onCheckQuota = { viewModel.checkQuota() },
                     onSettingsChanged = { viewModel.updateSettings(it) },
                     onExportBackup = { viewModel.exportBackup(it) },
                     onImportBackup = { json, onSuccess, onError -> viewModel.importBackup(json, onSuccess, onError) }
@@ -322,14 +325,15 @@ fun ExploreScreen(
             .fillMaxSize()
             .padding(16.dp)
     ) {
-        if (quotaIsLow(quota)) {
+        val quotaNow = rememberQuotaNow(quota)
+        if (quotaIsLow(quota, quotaNow)) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.errorContainer,
                 modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).testTag("quota_banner")
             ) {
                 Text(
-                    text = quotaLabel(quota),
+                    text = quotaLabel(quota, quotaNow),
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(12.dp)
@@ -2468,6 +2472,8 @@ fun FullViewPagerScreen(
 fun SettingsScreen(
     settings: Settings,
     quota: QuotaState,
+    quotaChecking: Boolean,
+    onCheckQuota: () -> Unit,
     onSettingsChanged: (Settings) -> Unit,
     onExportBackup: (onResult: (String?) -> Unit) -> Unit,
     onImportBackup: (jsonString: String, onSuccess: () -> Unit, onError: (String) -> Unit) -> Unit
@@ -2550,12 +2556,28 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Unsplash API", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyLarge)
+                val quotaNow = rememberQuotaNow(quota)
                 Text(
-                    text = quotaLabel(quota),
+                    text = quotaLabel(quota, quotaNow),
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (quotaIsLow(quota)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (quotaIsLow(quota, quotaNow)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.testTag("quota_label")
                 )
+                OutlinedButton(
+                    onClick = onCheckQuota,
+                    enabled = !quotaChecking,
+                    modifier = Modifier.testTag("quota_check_button")
+                ) {
+                    if (quotaChecking) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Checking…")
+                    } else {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Check now (uses 1 request)")
+                    }
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,

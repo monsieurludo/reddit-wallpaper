@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.example.data.api.QuotaState
+import com.example.ui.msUntilQuotaExpiry
 import com.example.ui.quotaIsLow
 import com.example.ui.quotaLabel
 import org.junit.Assert.assertEquals
@@ -14,7 +15,7 @@ class QuotaFormatTest {
 
     @Test fun `unknown quota says so`() {
         assertEquals(
-            "Unsplash requests this hour: unknown until the first request",
+            "Not checked yet. Tap Check now to see how many requests are left.",
             quotaLabel(QuotaState(remaining = null, resetAtMs = null), now)
         )
     }
@@ -35,7 +36,7 @@ class QuotaFormatTest {
 
     @Test fun `quota whose window has passed is treated as unknown`() {
         val stale = QuotaState(remaining = 0, limit = 50, resetAtMs = now - 1)
-        assertEquals("Unsplash requests this hour: unknown until the first request", quotaLabel(stale, now))
+        assertEquals("Not checked yet. Tap Check now to see how many requests are left.", quotaLabel(stale, now))
         assertFalse(quotaIsLow(stale, now))
     }
 
@@ -44,5 +45,12 @@ class QuotaFormatTest {
         assertTrue(quotaIsLow(QuotaState(0, 50, now + minute), now))
         assertFalse(quotaIsLow(QuotaState(6, 50, now + minute), now))
         assertFalse(quotaIsLow(QuotaState(null, 50, null), now))
+    }
+
+    @Test fun `expiry delay is the time to the reset, and none when unknown or already passed`() {
+        assertEquals(minute + 1, msUntilQuotaExpiry(QuotaState(34, 50, now + minute), now))
+        assertEquals(null, msUntilQuotaExpiry(QuotaState(null, 50, null), now))
+        assertEquals(null, msUntilQuotaExpiry(QuotaState(34, 50, now - 1), now))
+        assertEquals(null, msUntilQuotaExpiry(QuotaState(34, 50, now), now))
     }
 }

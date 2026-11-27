@@ -44,7 +44,7 @@ private class FakeService : UnsplashService {
     }
 
     override suspend fun topics(per_page: Int, order_by: String): List<UnsplashTopicDto> {
-        calls += "topics"
+        calls += "topics($per_page)"
         error?.let { throw it }
         return listOf(UnsplashTopicDto("1", "nature", "Nature"))
     }
@@ -258,5 +258,43 @@ class UnsplashFeedTest {
         val ref = CategoryRef("search", "a:b c", MediaType.ILLUSTRATIONS)
         val fav = com.example.data.db.FavoriteCategory(ref.slug, "x", ref.type, ref.media.apiName)
         assertEquals(CategoryRef("search", "a:b c", MediaType.ILLUSTRATIONS), fav.toRef())
+    }
+
+    @Test fun `probeQuota spends exactly one cheap request and bypasses the cache`() = runBlocking {
+        val f = feed()
+        f.probeQuota()
+        f.probeQuota()
+        assertEquals(listOf("topics(1)", "topics(1)"), service.calls)
+    }
+
+    @Test fun `probeQuota without a key fails before any network call`() {
+        try {
+            runBlocking { feed("").probeQuota() }
+            fail("expected UnsplashKeyMissingException")
+        } catch (e: UnsplashKeyMissingException) {
+            assertTrue(service.calls.isEmpty())
+        }
+    }
+
+    @Test fun `probeQuota skips the network while the limit is known to be used up`() = runBlocking {
+        UnsplashRateLimiter.noteRateLimited()
+        feed().probeQuota()
+        assertTrue(service.calls.isEmpty())
+    }
+
+    @Test fun `probeQuota treats 403 and 429 as an answer not an error`() = runBlocking {
+        for (code in listOf(403, 429)) {
+            UnsplashRateLimiter.reset()
+            service.error = httpError(code)
+            feed().probeQuota()
+            assertTrue("code $code", UnsplashRateLimiter.secondsRemaining() > 0)
+            assertEquals(0, UnsplashRateLimiter.quota.value.remaining)
+        }
+    }
+
+    @Test fun `probeQuota lets other failures through so the UI can say it could not check`() {
+        service.error = RuntimeException("offline")
+        val e = runCatching { runBlocking { feed().probeQuota() } }.exceptionOrNull()
+        assertEquals("offline", e?.message)
     }
 }

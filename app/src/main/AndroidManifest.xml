@@ -10,9 +10,9 @@
     <!-- Only this app can send the widget-update broadcast. Prevents other apps
          from triggering wallpaper fetches (rate-limit abuse / unwanted changes). -->
     <permission
-        android:name="com.example.permission.WIDGET_UPDATE"
+        android:name="${applicationId}.permission.WIDGET_UPDATE"
         android:protectionLevel="signature" />
-    <uses-permission android:name="com.example.permission.WIDGET_UPDATE" />
+    <uses-permission android:name="${applicationId}.permission.WIDGET_UPDATE" />
 
     <application
         android:name=".WallpaperApplication"
@@ -38,7 +38,7 @@
         <receiver
             android:name=".widget.WallpaperUpdateWidget"
             android:exported="true"
-            android:permission="com.example.permission.WIDGET_UPDATE">
+            android:permission="${applicationId}.permission.WIDGET_UPDATE">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="com.example.widget.ACTION_UPDATE_WALLPAPER" />
