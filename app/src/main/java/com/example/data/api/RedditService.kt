@@ -7,34 +7,25 @@ import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.GET
-import retrofit2.http.Path
 import retrofit2.http.Query
-import retrofit2.http.Url
 import java.util.concurrent.TimeUnit
 
-import okhttp3.ResponseBody
-
 interface RedditService {
-    @GET
-    suspend fun getSubredditRss(@Url url: String): ResponseBody
-
-    @GET("r/{subreddit}/{sort}.json")
-    suspend fun getSubredditJson(
-        @Path("subreddit") subreddit: String,
-        @Path("sort") sort: String,
-        @Query("limit") limit: Int = 30,
-        @Query("after") after: String? = null
-    ): RedditListingResponse
-
-    @GET("search.json")
-    suspend fun searchSubmissions(
-        @Query("q") query: String,
-        @Query("limit") limit: Int = 50,
-        @Query("after") after: String? = null
-    ): RedditListingResponse
+    /**
+     * Arctic Shift archive search (Reddit mirror). Newest-first, no auth. [before] accepts
+     * a relative offset ("2d") or epoch seconds, so it doubles as the paging cursor.
+     */
+    @GET("api/posts/search")
+    suspend fun searchPosts(
+        @Query("subreddit") subreddit: String,
+        @Query("before") before: String,
+        @Query("sort") sort: String = "desc",
+        @Query("limit") limit: Int = 100,
+        @Query("fields") fields: String = ArcticPost.FIELDS
+    ): ArcticPostsResponse
 
     companion object {
-        private const val BASE_URL = "https://www.reddit.com/"
+        private const val BASE_URL = "https://arctic-shift.photon-reddit.com/"
 
         /**
          * Single descriptive User-Agent reused for every Reddit request AND image

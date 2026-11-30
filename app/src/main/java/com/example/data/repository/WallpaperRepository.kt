@@ -8,7 +8,7 @@ import android.util.Log
 import com.example.data.api.RedditPost
 import com.example.data.api.RedditPostsPage
 import com.example.data.api.RedditService
-import com.example.data.api.parseIso8601ToUtc
+import com.example.data.api.ArcticPost
 import com.example.data.db.*
 import com.example.utils.scaleAndCenterCropBitmap
 import kotlinx.coroutines.Dispatchers
@@ -104,62 +104,35 @@ fun toFullResRedditUrl(url: String?): String? {
         .substringBefore('?')
 }
 
-fun parseRedditRss(xml: String, subreddit: String): List<RedditPost> {
-    val entries = xml.split("<entry>").drop(1)
-    val posts = mutableListOf<RedditPost>()
-    
-    for (entry in entries) {
-        val title = Regex("<title>([^<]+)</title>").find(entry)?.groupValues?.get(1)?.replace("&amp;", "&") ?: ""
-        val link = Regex("<link href=\"([^\"]+)\"").find(entry)?.groupValues?.get(1) ?: ""
-        val id = Regex("<id>([^<]+)</id>").find(entry)?.groupValues?.get(1) ?: link.hashCode().toString()
-        val author = Regex("<name>([^<]+)</name>").find(entry)?.groupValues?.get(1) ?: ""
-        
-        val contentMatch = Regex("<content type=\"html\">([^<]+)</content>").find(entry)
-        val htmlContent = contentMatch?.groupValues?.get(1)?.replace("&lt;", "<")?.replace("&gt;", ">")?.replace("&quot;", "\"")?.replace("&amp;", "&") ?: ""
-        
-        // The <img src> is a CROPPED preview.redd.it URL with a query string (~640px),
-        // while the [link] is the clean full-resolution direct image (i.redd.it/...).
-        // Prefer the full-res [link] for the wallpaper itself; fall back to the preview.
-        val srcRegex = """src="([^"]+)"""".toRegex()
-        val previewUrl = srcRegex.find(htmlContent)?.groupValues?.get(1)?.replace("&amp;", "&")
+/**
+ * Archive posts are only trusted once Arctic Shift has synced real scores (~36h after
+ * posting; before that every score is ~1), so every request asks for posts older than this.
+ */
+const val ARCTIC_MIN_AGE = "2d"
 
-        val linkRegex = """<span><a href="([^"]+)">\[link\]</a></span>""".toRegex()
-        val outLinkUrl = linkRegex.find(htmlContent)?.groupValues?.get(1)?.replace("&amp;", "&")
-
-        // Choose the best full-image URL, then the smaller preview as thumbnail.
-        // If we fall back to the cropped preview, upgrade it to the full-res i.redd.it
-        // original (same image ID) so wallpapers are never the low-res 640px crop.
-        val finalImageUrl = (outLinkUrl?.takeIf { isImageUrl(it) } ?: previewUrl)
-            ?.let { toFullResRedditUrl(it) }
-        val thumbnailUrl = previewUrl ?: finalImageUrl
-
-        val published = Regex("<published>([^<]+)</published>").find(entry)?.groupValues?.get(1)
-            ?: Regex("<updated>([^<]+)</updated>").find(entry)?.groupValues?.get(1)
-        // Real timestamp only. If Reddit didn't give us one, leave it null — never
-        // fabricate a date, because that is exactly what made "sort by newest" lie.
-        val createdUtcVal = parseIso8601ToUtc(published)
-
-        if (finalImageUrl != null) {
-            posts.add(
-                RedditPost(
-                    id = id,
-                    title = title,
-                    subreddit = subreddit,
-                    url = finalImageUrl,
-                    thumbnail = thumbnailUrl,
-                    is_self = false,
-                    over_18 = false,
-                    permalink = link,
-                    created_utc = createdUtcVal,
-                    author = author,
-                    score = 10,
-                    preview = null
-                )
-            )
-        }
+/**
+ * Maps Arctic Shift posts to [RedditPost]s usable as wallpapers: image posts only (no
+ * galleries, which need fields the API won't return), no NSFW, with real timestamps/scores.
+ */
+fun arcticPostsToRedditPosts(posts: List<ArcticPost>, subreddit: String): List<RedditPost> =
+    posts.mapNotNull { p ->
+        val url = p.url?.replace("&amp;", "&")?.let { toFullResRedditUrl(it) }
+        if (p.over_18 == true || p.post_hint != "image" || !isImageUrl(url)) return@mapNotNull null
+        RedditPost(
+            id = "t3_${p.id}",
+            title = p.title.orEmpty(),
+            subreddit = p.subreddit ?: subreddit,
+            url = url,
+            thumbnail = url,
+            is_self = false,
+            over_18 = false,
+            permalink = "https://www.reddit.com/r/${p.subreddit ?: subreddit}/comments/${p.id}/",
+            created_utc = p.created_utc,
+            author = p.author,
+            score = p.score,
+            preview = null
+        )
     }
-    return posts
-}
 
 class WallpaperRepository(
     private val redditService: RedditService,
@@ -171,115 +144,70 @@ class WallpaperRepository(
     // so image downloads are throttled/identified consistently with API calls.
     private val okHttpClient = RedditService.buildOkHttpClient()
 
-    // --- Subreddit Posts Fetching ---
-
-    suspend fun getSubredditPosts(subreddit: String, after: String? = null): List<RedditPost> {
-        return withContext(Dispatchers.IO) {
-            val cleanSub = subreddit.trim().replace("r/", "").replace("/", "").replace(" ", "")
-            if (cleanSub.isEmpty()) return@withContext emptyList()
-
-            // RSS-first: /new.rss returns the genuinely newest posts with real <published>
-            // timestamps, and is throttled less aggressively than the .json endpoint.
-            // Throws RedditRateLimitedException on 429/403 so the caller can tell
-            // "throttled" apart from "genuinely empty / doesn't exist".
-            val posts = fetchNewestPosts(cleanSub)
-
-            if (posts.isEmpty()) {
-                throw Exception("Subreddit r/$cleanSub does not exist or has no posts.")
-            }
-
-            val validPosts = posts.filter { !(it.is_self ?: false) && isImageUrl(it.url) }
-            if (validPosts.isEmpty()) return@withContext emptyList()
-
-            validPosts.sortedByDescending { it.created_utc ?: 0.0 }
-        }
+    private companion object {
+        const val PAGE_SIZE = 100
     }
 
-    /**
-     * Fetches the newest posts for a subreddit via RSS only. The unauthenticated .json
-     * endpoint returns 403 for us every time, so it was never a working fallback — it
-     * only added a request against the per-IP limit. RSS carries real timestamps.
-     *
-     * - Returns an empty list when the endpoint responded but had no image posts.
-     * - Throws [RedditRateLimitedException] (with a real retry-after) on 429/403, so the
-     *   UI never mislabels throttling as "subreddit does not exist".
-     */
-    private suspend fun fetchNewestPosts(cleanSub: String): List<RedditPost> {
-        try {
-            val rssUrl = "https://www.reddit.com/r/$cleanSub/new.rss?limit=100"
-            val responseXml = redditService.getSubredditRss(url = rssUrl).string()
-            return parseRedditRss(responseXml, cleanSub)
-        } catch (e: Exception) {
-            Log.w("WallpaperRepository", "Reddit RSS failed for r/$cleanSub: ${e.message}")
-            if (e is retrofit2.HttpException && e.code() == 404) {
-                throw Exception("Subreddit r/$cleanSub does not exist or is private.")
+    // --- Subreddit Posts Fetching ---
+
+    /** Rotation candidates: the best-scoring image posts older than [ARCTIC_MIN_AGE]. */
+    suspend fun getSubredditPosts(subreddit: String): List<RedditPost> {
+        return withContext(Dispatchers.IO) {
+            val cleanSub = cleanSubredditName(subreddit)
+            if (cleanSub.isEmpty()) return@withContext emptyList()
+
+            val posts = fetchArchivePage(cleanSub, ARCTIC_MIN_AGE)
+            if (posts.raw.isEmpty()) {
+                throw Exception("Subreddit r/$cleanSub does not exist or has no posts.")
             }
-            if (isRateLimit(e)) throw rateLimitException(cleanSub)
-            return emptyList()
+            posts.images.sortedByDescending { it.score ?: 0 }
         }
     }
 
     suspend fun getSubredditPostsSorted(
         subreddit: String,
         sort: String = "hot",
-        limit: Int = 30,
         after: String? = null
     ): RedditPostsPage {
         return withContext(Dispatchers.IO) {
-            val cleanSub = subreddit.trim().replace("r/", "").replace("/", "").replace(" ", "")
+            val cleanSub = cleanSubredditName(subreddit)
             if (cleanSub.isEmpty()) return@withContext RedditPostsPage(emptyList(), null)
 
-            var posts: List<RedditPost> = emptyList()
-            var nextAfter: String? = null
+            // Date-ordered pages; the cursor is the created_utc (epoch seconds) of the last
+            // raw post, passed back as `before`, so it also pages past runs of non-images.
+            val page = fetchArchivePage(cleanSub, after ?: ARCTIC_MIN_AGE)
+            val nextAfter = page.raw.lastOrNull()?.created_utc?.toLong()?.toString()
+                ?.takeIf { page.raw.size >= PAGE_SIZE }
 
-            // RSS ONLY for browsing. The unauthenticated .json endpoint returns 403 for
-            // us every time, so it was never a working fallback — it only doubled the
-            // request count and made rate-limiting worse. RSS supports cursor pagination
-            // via &after=<fullname>&count=<n> and carries real timestamps + true ordering.
-            try {
-                // Base path per sort, plus any sort-specific query param (top needs a time window).
-                val (feed, sortQuery) = when (sort) {
-                    "top" -> "top.rss" to "t=week&"
-                    "hot" -> "hot.rss" to ""
-                    else -> "new.rss" to ""
-                }
-                val cursor = if (after != null) "&after=$after&count=$limit" else ""
-                val rssUrl = "https://www.reddit.com/r/$cleanSub/$feed?${sortQuery}limit=$limit$cursor"
-                val responseXml = redditService.getSubredditRss(url = rssUrl).string()
-                posts = parseRedditRss(responseXml, cleanSub)
-                // The next cursor is the fullname of the last entry; null when the page
-                // came back empty (no more pages), so the ViewModel stops paging.
-                nextAfter = posts.lastOrNull()?.id
-            } catch (e: Exception) {
-                Log.w("WallpaperRepository", "Reddit sorted RSS failed for r/$cleanSub ($sort): ${e.message}")
-                if (e is retrofit2.HttpException && e.code() == 404) {
-                    throw Exception("Subreddit r/$cleanSub does not exist or is private.")
-                }
-                // Distinguish throttling from a genuine miss so the UI can say
-                // "try again in a moment" rather than a false "does not exist".
-                if (isRateLimit(e)) {
-                    throw rateLimitException(cleanSub)
-                }
-                // Honest failure: no fresh posts, no cursor. Never substitute stale data.
-                return@withContext RedditPostsPage(emptyList(), null)
+            val sorted = when (sort) {
+                "new" -> page.images.sortedByDescending { it.created_utc ?: 0.0 }
+                "old" -> page.images.sortedBy { it.created_utc ?: 0.0 }
+                else -> page.images.sortedByDescending { it.score ?: 0 } // hot / top
             }
-
-            val validPosts = posts.filter { !(it.is_self ?: false) && isImageUrl(it.url) }
-
-            if (validPosts.isEmpty()) {
-                // Keep the cursor so the caller can page past a run of non-image posts,
-                // but only if we actually have more pages to fetch.
-                return@withContext RedditPostsPage(emptyList(), nextAfter)
-            }
-
-            val sortedResult = when (sort) {
-                "new" -> validPosts.sortedByDescending { it.created_utc ?: 0.0 }
-                "old" -> validPosts.sortedBy { it.created_utc ?: 0.0 }
-                else -> validPosts // Preserve natural feed/API sequence for hot, top, etc.
-            }
-            RedditPostsPage(sortedResult, nextAfter)
+            RedditPostsPage(sorted, nextAfter)
         }
     }
+
+    private class ArchivePage(val raw: List<ArcticPost>, val images: List<RedditPost>)
+
+    /**
+     * One Arctic Shift request. Throws [RedditRateLimitedException] on 429 so the UI can
+     * show a countdown; other failures return an empty page (never stale data).
+     */
+    private suspend fun fetchArchivePage(cleanSub: String, before: String): ArchivePage {
+        try {
+            val response = redditService.searchPosts(subreddit = cleanSub, before = before, limit = PAGE_SIZE)
+            val raw = response.data.orEmpty()
+            return ArchivePage(raw, arcticPostsToRedditPosts(raw, cleanSub))
+        } catch (e: Exception) {
+            Log.w("WallpaperRepository", "Arctic Shift failed for r/$cleanSub: ${e.message}")
+            if (isRateLimit(e)) throw rateLimitException(cleanSub)
+            return ArchivePage(emptyList(), emptyList())
+        }
+    }
+
+    private fun cleanSubredditName(subreddit: String) =
+        subreddit.trim().replace("r/", "").replace("/", "").replace(" ", "")
 
     // --- Database Favorites ---
 

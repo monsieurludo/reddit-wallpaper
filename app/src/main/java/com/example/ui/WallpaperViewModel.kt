@@ -365,13 +365,9 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
                     else -> "new"
                 }
 
-                // Fetch a big page in ONE request rather than many small paged requests —
-                // far friendlier to Reddit's ~1-req/30s per-IP limit.
-                val limit = 50
                 val result = repository.getSubredditPostsSorted(
                     subreddit = sub,
                     sort = redditSort,
-                    limit = limit,
                     after = if (reset) null else detailAfterCursor
                 )
 
@@ -385,9 +381,8 @@ class WallpaperViewModel(application: Application) : AndroidViewModel(applicatio
                 val finalSorted = when (_detailSort.value) {
                     // Real timestamps → true newest-first.
                     "newest" -> combined.sortedByDescending { it.created_utc ?: 0.0 }
-                    // Hottest: preserve Reddit's native /hot ranking (the order the
-                    // feed arrived in). RSS has no score, so we must NOT re-sort.
-                    else -> combined
+                    // Hottest: archive pages are date-ordered, so rank by synced score.
+                    else -> combined.sortedByDescending { it.score ?: 0 }
                 }
 
                 val deduped = finalSorted.distinctBy { it.id }

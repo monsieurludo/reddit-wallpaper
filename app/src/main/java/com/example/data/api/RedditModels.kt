@@ -2,30 +2,6 @@ package com.example.data.api
 
 import com.squareup.moshi.JsonClass
 
-/**
- * Parses an ISO-8601 date string (as returned by Reddit RSS <published>/<updated>
- * and the JSON API) into a UTC epoch-seconds value.
- *
- * Returns null when the input is blank or unparseable. Callers MUST treat null as
- * "unknown timestamp" and never substitute a fabricated value — a real timestamp is
- * the only thing that makes "sort by newest" trustworthy.
- */
-fun parseIso8601ToUtc(dateStr: String?): Double? {
-    if (dateStr.isNullOrBlank()) return null
-    return try {
-        // Instant.parse handles standard "Z" or offsets
-        val instant = java.time.Instant.parse(dateStr)
-        instant.epochSecond.toDouble()
-    } catch (e: Exception) {
-        try {
-            val offsetDateTime = java.time.OffsetDateTime.parse(dateStr)
-            offsetDateTime.toInstant().epochSecond.toDouble()
-        } catch (e2: Exception) {
-            null
-        }
-    }
-}
-
 @JsonClass(generateAdapter = true)
 data class RedditListingResponse(
     val data: RedditListingData?
@@ -101,3 +77,28 @@ data class RedditPostsPage(
     val posts: List<RedditPost>,
     val after: String?
 )
+
+/** Arctic Shift `/api/posts/search` envelope; [data] is null when [error] is set. */
+@JsonClass(generateAdapter = true)
+data class ArcticPostsResponse(
+    val data: List<ArcticPost>?,
+    val error: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ArcticPost(
+    val id: String,
+    val title: String?,
+    val subreddit: String?,
+    val url: String?,
+    val post_hint: String?,
+    val over_18: Boolean?,
+    val score: Int?,
+    val created_utc: Double?,
+    val author: String?
+) {
+    companion object {
+        /** The API rejects unknown field names (e.g. permalink, is_self) with HTTP 400. */
+        const val FIELDS = "id,title,subreddit,url,post_hint,over_18,score,created_utc,author"
+    }
+}
