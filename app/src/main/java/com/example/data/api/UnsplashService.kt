@@ -64,6 +64,13 @@ interface UnsplashService {
         @Query("orientation") orientation: String? = null
     ): UnsplashSearchDto
 
+    /**
+     * One random photo. Unlike /topics and /photos this is never served from Unsplash's CDN cache
+     * (`Cache-Control: private`), so it always counts against the quota and its remaining header is current.
+     */
+    @GET("photos/random")
+    suspend fun randomPhotos(@Query("count") count: Int = 1): List<UnsplashPhotoDto>
+
     /** Unsplash requires a ping to a photo's download_location when it is used. */
     @GET
     suspend fun trackDownload(@Url url: String): ResponseBody
@@ -86,7 +93,12 @@ interface UnsplashService {
             // Track the hourly quota from every API response. 403/429 both mean throttled.
             val quotaInterceptor = Interceptor { chain ->
                 val response = chain.proceed(chain.request())
-                UnsplashRateLimiter.noteRemaining(response.header("X-Ratelimit-Remaining")?.toIntOrNull())
+                // Responses replayed from Unsplash's CDN cache did not spend quota and carry the count from
+                // when they were stored, so they would show an old number. Only fresh responses are readings.
+                val fromCdnCache = response.header("X-Cache")?.contains("hit", ignoreCase = true) == true
+                if (!fromCdnCache) {
+                    UnsplashRateLimiter.noteRemaining(response.header("X-Ratelimit-Remaining")?.toIntOrNull())
+                }
                 if (response.code == 403 || response.code == 429) {
                     UnsplashRateLimiter.noteRateLimited()
                 }

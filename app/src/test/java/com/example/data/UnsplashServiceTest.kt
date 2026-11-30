@@ -74,6 +74,27 @@ class UnsplashServiceTest {
         assertEquals(0, UnsplashRateLimiter.secondsRemaining())
     }
 
+    @Test fun `cached responses carry a stale count and are ignored`() = runBlocking {
+        server.enqueue(MockResponse().setBody(topicsJson()).setHeader("X-Ratelimit-Remaining", "30").setHeader("X-Cache", "Miss from cloudfront, MISS"))
+        service.topics()
+        assertEquals(30, UnsplashRateLimiter.quota.value.remaining)
+
+        // A CDN hit replays an old response: its remaining count is from when it was stored.
+        server.enqueue(MockResponse().setBody(topicsJson()).setHeader("X-Ratelimit-Remaining", "49").setHeader("X-Cache", "Miss from cloudfront, HIT"))
+        service.topics()
+        assertEquals(30, UnsplashRateLimiter.quota.value.remaining)
+
+        server.enqueue(MockResponse().setBody(topicsJson()).setHeader("X-Ratelimit-Remaining", "29").setHeader("X-Cache", "Miss from cloudfront, MISS"))
+        service.topics()
+        assertEquals(29, UnsplashRateLimiter.quota.value.remaining)
+    }
+
+    @Test fun `random photo endpoint is requested for the quota probe`() = runBlocking {
+        server.enqueue(MockResponse().setBody("[]"))
+        service.randomPhotos()
+        assertEquals("/photos/random?count=1", server.takeRequest().path)
+    }
+
     @Test fun `remaining zero header sets a cooldown`() = runBlocking {
         server.enqueue(MockResponse().setBody(topicsJson()).setHeader("X-Ratelimit-Remaining", "0"))
         service.topics()

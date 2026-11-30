@@ -198,15 +198,15 @@ class UnsplashFeed(
     }
 
     /**
-     * Refreshes the hourly quota reading with one cheap request (it costs 1 of the 50). No cache:
-     * the point is the `X-Ratelimit-Remaining` header on the response. A 403/429 is itself the
+     * Refreshes the hourly quota reading with one request to an endpoint Unsplash never caches (it costs 1 of the 50).
+     * The point is the `X-Ratelimit-Remaining` header of a FRESH response; /topics would be replayed from a CDN cache. A 403/429 is itself the
      * answer ("used up"), not an error. When the limit is already known to be used up, no request is made.
      */
     suspend fun probeQuota() {
         if (!UnsplashService.isConfigured(accessKey)) throw UnsplashKeyMissingException()
         if (UnsplashRateLimiter.secondsRemaining() > 0) return
         try {
-            service.topics(per_page = 1)
+            service.randomPhotos(1)
         } catch (e: HttpException) {
             if (e.code() == 403 || e.code() == 429) UnsplashRateLimiter.noteRateLimited() else throw e
         }

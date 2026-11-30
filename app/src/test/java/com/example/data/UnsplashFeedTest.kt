@@ -62,6 +62,11 @@ private class FakeService : UnsplashService {
         calls += "searchIllustrations($query,p$page,$order_by,$orientation)"
         return UnsplashSearchDto(total = 1, total_pages = searchTotalPages, results = next())
     }
+    override suspend fun randomPhotos(count: Int): List<UnsplashPhotoDto> {
+        calls += "random($count)"
+        error?.let { throw it }
+        return emptyList()
+    }
     override suspend fun trackDownload(url: String): ResponseBody {
         downloads += url
         if (downloadFails) throw RuntimeException("boom")
@@ -264,7 +269,7 @@ class UnsplashFeedTest {
         val f = feed()
         f.probeQuota()
         f.probeQuota()
-        assertEquals(listOf("topics(1)", "topics(1)"), service.calls)
+        assertEquals("uses the uncached endpoint", listOf("random(1)", "random(1)"), service.calls)
     }
 
     @Test fun `probeQuota without a key fails before any network call`() {
